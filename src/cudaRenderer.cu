@@ -32,16 +32,18 @@
 
 CudaRenderer::CudaRenderer(int numParticles, unsigned int seed, float boxScale)
     : SPH_sim(seed, boxScale), numParticles(numParticles),
-      positions(nullptr), velocities(nullptr), densities(nullptr),
-      posTmp(nullptr), velTmp(nullptr), cellStart(nullptr), rank(nullptr), vboResource(nullptr) {}
+      positions(nullptr), velocities(nullptr), densities(nullptr), predictedPos(nullptr),
+      posTmp(nullptr), velTmp(nullptr), predPosTmp(nullptr), cellStart(nullptr), rank(nullptr), vboResource(nullptr) {}
 
 CudaRenderer::~CudaRenderer() {
     if (vboResource) cudaGraphicsUnregisterResource(vboResource);
     cudaFree(positions);
     cudaFree(velocities);
     cudaFree(densities);
+    cudaFree(predictedPos);
     cudaFree(posTmp);
     cudaFree(velTmp);
+    cudaFree(predPosTmp);
     cudaFree(cellStart);
     cudaFree(rank);
 }
@@ -87,8 +89,10 @@ void CudaRenderer::setup(unsigned int vbo) {
     cudaCheck(cudaMalloc(&positions, numParticles * sizeof(float4)));
     cudaCheck(cudaMalloc(&velocities, numParticles * sizeof(float4)));
     cudaCheck(cudaMalloc(&densities, numParticles * sizeof(float)));
+    cudaCheck(cudaMalloc(&predictedPos, numParticles * sizeof(float4)));
     cudaCheck(cudaMalloc(&posTmp, numParticles * sizeof(float4)));
     cudaCheck(cudaMalloc(&velTmp, numParticles * sizeof(float4)));
+    cudaCheck(cudaMalloc(&predPosTmp, numParticles * sizeof(float4)));
     cudaCheck(cudaMalloc(&cellStart, (grid.numCells() + 1) * sizeof(int)));
     cudaCheck(cudaMalloc(&rank, numParticles * sizeof(int)));
     cudaCheck(cudaMemcpy(positions, pos.data(), numParticles * sizeof(float4), cudaMemcpyHostToDevice));
@@ -106,6 +110,20 @@ __device__ float calculateDensity(const float4* positions, float4 pos, Grid grid
     });
 
     return density;
+}
+
+__device__ float3 calculateViscosityForce(const float4* positions, const float4* velocities, int particleIndex, Grid grid, const int* cellStart) {
+    float3 viscosity = make_float3(0.f, 0.f, 0.f);
+    const float4 pos = positions[particleIndex];
+    const float4 vel = velocities[particleIndex];
+    grid.forEachNeighbor(pos.x, pos.y, cellStart, [&](int particle) {
+        float4 d = positions[particle] - pos;
+        float influence = viscositySmoothingKernel(kSmoothingRadius, dot(d, d));
+        float4 vj = velocities[particle];
+        viscosity += make_float3(vj.x - vel.x, vj.y - vel.y, vj.z - vel.z) * influence;
+    });
+
+    return viscosity * kViscosityStrength;
 }
 
 // A = summation {A_j / p_j * ∇W} = summation {∇W}
@@ -170,6 +188,21 @@ __global__ void kernelPressures(float4* pos, float4* vel, float* densities, Grid
     vel[i] += pressureAccel * dt;
 }
 
+// Reads every neighbor's velocity, so it writes to a separate buffer (velOut):
+// updating vel in place would let threads read a mix of old and new velocities.
+__global__ void kernelViscosity(const float4* pos, const float4* vel, float4* velOut, Grid grid, const int* cellStart, int n, float dt) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+
+    // Like Sebastian's: no division by density, the strength absorbs it
+    float3 viscosityAccel = calculateViscosityForce(pos, vel, i, grid, cellStart);
+    float4 v = vel[i];   // keeps w (particle id)
+    v.x += viscosityAccel.x * dt;
+    v.y += viscosityAccel.y * dt;
+    v.z += viscosityAccel.z * dt;
+    velOut[i] = v;
+}
+
 __global__ void kernelStep(float4* pos, float4* vel, float* densities, Grid grid, int n, float dt) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
@@ -177,7 +210,7 @@ __global__ void kernelStep(float4* pos, float4* vel, float* densities, Grid grid
     float4 p = pos[i];
     float4 v = vel[i];
 
-    v.y += kGravity * dt;
+    // v.y += kGravity * dt;
     p.x += v.x * dt;
     p.y += v.y * dt;
 
@@ -190,6 +223,18 @@ __global__ void kernelStep(float4* pos, float4* vel, float* densities, Grid grid
     vel[i] = v;
 }
 
+// Predict future positions based on current velocity
+__global__ void kernelPredict(const float4* pos, float4* vel, float4* pred, int n, float dt) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+
+    float4 p = pos[i];
+    float4 v = vel[i];
+    v.y += kGravity * dt;
+    vel[i] = v;
+    pred[i] = make_float4(p.x + v.x * kPredictLookahead, p.y + v.y * kPredictLookahead, 0.f, 0.f);
+}
+
 __global__ void kernelCount(const float4* pos, int* cellStart, int* rank, Grid grid, int n) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
@@ -197,14 +242,16 @@ __global__ void kernelCount(const float4* pos, int* cellStart, int* rank, Grid g
     rank[i] = atomicAdd(&cellStart[grid.cellOf(pos[i].x, pos[i].y)], 1);
 }
 
-__global__ void kernelReorder(const float4* pos, const float4* vel, float4* posTmp, float4* velTmp,
+__global__ void kernelReorder(const float4* pos, const float4* vel, const float4* pred,
+                              float4* posTmp, float4* velTmp, float4* predPosTmp,
                               const int* cellStart, const int* rank, Grid grid, int n) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
 
-    int dst = cellStart[grid.cellOf(pos[i].x, pos[i].y)] + rank[i];
+    int dst = cellStart[grid.cellOf(pred[i].x, pred[i].y)] + rank[i];
     posTmp[dst] = pos[i];
     velTmp[dst] = vel[i];
+    predPosTmp[dst] = pred[i];
 }
 
 void CudaRenderer::buildGrid() {
@@ -212,30 +259,27 @@ void CudaRenderer::buildGrid() {
     int blocks  = (numParticles + threads - 1) / threads;
     int cells   = grid.numCells() + 1;
     cudaCheck(cudaMemset(cellStart, 0, cells * sizeof(int)));
-    kernelCount<<<blocks, threads>>>((float4*)positions, cellStart, rank, grid, numParticles);
+    kernelCount<<<blocks, threads>>>((float4*)predictedPos, cellStart, rank, grid, numParticles);
     thrust::exclusive_scan(thrust::device, cellStart, cellStart + cells, cellStart);
-    kernelReorder<<<blocks, threads>>>((float4*)positions, (float4*)velocities, (float4*)posTmp, (float4*)velTmp,
-                                       cellStart, rank, grid, numParticles);
+    kernelReorder<<<blocks, threads>>>((float4*)positions, (float4*)velocities, (float4*)predictedPos, (float4*)posTmp, (float4*)velTmp,
+                                       (float4*)predPosTmp, cellStart, rank, grid, numParticles);
     std::swap(positions, posTmp);
     std::swap(velocities, velTmp);
+    std::swap(predictedPos, predPosTmp);
 }
 
 void CudaRenderer::step(float dt) {
-    buildGrid();
-
     int threads = 256;
     int blocks  = (numParticles + threads - 1) / threads;
-    kernelDensities<<<blocks, threads>>>((float4*)positions, densities, grid, cellStart, numParticles);
-    kernelPressures<<<blocks, threads>>>((float4*)positions, (float4*)velocities, densities, grid, cellStart, numParticles, dt);
+    kernelPredict<<<blocks, threads>>>((float4*)positions, (float4*)velocities, (float4*)predictedPos, numParticles, dt);
+    buildGrid(); // TODO may be appropriate to only build grid once per display step than sim step, or only build once every k*dt seconds
+
+    kernelDensities<<<blocks, threads>>>((float4*)predictedPos, densities, grid, cellStart, numParticles);
+    kernelPressures<<<blocks, threads>>>((float4*)predictedPos, (float4*)velocities, densities, grid, cellStart, numParticles, dt);
+    kernelViscosity<<<blocks, threads>>>((float4*)predictedPos, (float4*)velocities, (float4*)velTmp, grid, cellStart, numParticles, dt);
+    std::swap(velocities, velTmp);
     kernelStep<<<blocks, threads>>>((float4*)positions, (float4*)velocities, densities, grid, numParticles, dt);
     cudaCheck(cudaGetLastError());
-
-    // static int k = 0;
-    // if (k++ % 240 == 0) {
-    //     float d0;
-    //     cudaCheck(cudaMemcpy(&d0, densities + sizeof(float), sizeof(float), cudaMemcpyDeviceToHost));
-    //     printf("density: %.4f\n", d0);
-    // }
 }
 
 // Copy positions into the VBO and color each particle by speed. Once per frame.

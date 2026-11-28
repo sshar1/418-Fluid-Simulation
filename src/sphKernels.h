@@ -19,6 +19,15 @@ HOST_DEVICE inline float smoothingKernelDerivative(float radius, float dst) {
     return (dst - radius) * kSpikyDerivNorm;
 }
 
+// Poly6 kernel, as in Sebastian's viscosity. Smooth and flat near d = 0, so very
+// close neighbors don't dominate. Takes the squared distance, so no sqrt.
+HOST_DEVICE inline float viscositySmoothingKernel(float radius, float dst2) {
+    float r2 = radius * radius;
+    if (dst2 >= r2) return 0;
+    float v = r2 - dst2;
+    return v * v * v * kPoly6Norm;
+}
+
 HOST_DEVICE inline float calculateSharedPressure(float density1, float density2) {
     float pressure1 = densityToPressure(density1);
     float pressure2 = densityToPressure(density2);

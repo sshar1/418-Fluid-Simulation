@@ -12,16 +12,20 @@ private:
     float* nearDensities;   // n * float
     float* predictedPos;    // n * float4
     float* predPosTmp;      // n * float4
+    float* lambdas;         // n * float, PBF λ per particle
+    float* dMaxErr;         // 1 float, PBF max C_i of the current iteration
     float* posTmp;
     float* velTmp;
     int* cellStart;
     int* rank;
     cudaGraphicsResource* vboResource;
+    bool usePBF;
 
     void buildGrid();
+    void stepPBF(float dt);
 
 public:
-    CudaRenderer(int numParticles, unsigned int seed, float boxScale = 1.f);
+    CudaRenderer(int numParticles, unsigned int seed, float boxScale = 1.f, bool usePBF = false);
     ~CudaRenderer();
 
     int  getNumParticles() const override { return numParticles; }

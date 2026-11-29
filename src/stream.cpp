@@ -53,7 +53,7 @@ bool makeOffscreenContext() {
     return true;
 }
 
-int runStream(SPH_sim* sim) {
+int runStream(SPH_sim* sim, float dt) {
     // stdout belongs to the frame stream from here on
     FILE* out = fdopen(dup(STDOUT_FILENO), "wb");
     dup2(STDERR_FILENO, STDOUT_FILENO);
@@ -80,7 +80,7 @@ int runStream(SPH_sim* sim) {
     const unsigned int hdr[2] = { kMagic, (unsigned int)n };
     const float world[3] = { kBoundsW, kBoundsH, kParticleRadius };
     const auto minFrame = std::chrono::duration<double>(1.0 / kMaxFps);
-    FixedStepper stepper;   // same real-time stepping as the GLUT window
+    FixedStepper stepper(dt);   // same real-time stepping as the GLUT window
 
     // Once a second, print to stderr where each frame's time went
     using Clock = std::chrono::steady_clock;
@@ -92,7 +92,7 @@ int runStream(SPH_sim* sim) {
     while (true) {
         auto start = Clock::now();
         int steps = stepper.stepsThisFrame();
-        for (int s = 0; s < steps; s++) sim->step(kDt);
+        for (int s = 0; s < steps; s++) sim->step(dt);
         sim->writeToVBO();
 
         // Kernel launches are async; this readback waits for all of them, so

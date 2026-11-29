@@ -15,6 +15,8 @@ static const int kWindowH = (int)(kWindowW * kBoundsH / kBoundsW);
 
 static SPH_sim* gSim = nullptr;
 static GLuint vbo = 0;
+static float gDt = kDt;          // kDtPBF when run with "pbf"
+static const char* gMode = "SPH";
 static FixedStepper gStepper;
 static int frames = 0;
 static int stepsSinceTitle = 0;
@@ -22,7 +24,7 @@ static int lastFrameTime = 0;
 
 static void display() {
     int steps = gStepper.stepsThisFrame();
-    for (int s = 0; s < steps; s++) gSim->step(kDt);
+    for (int s = 0; s < steps; s++) gSim->step(gDt);
     if (steps > 0) gSim->writeToVBO();
     stepsSinceTitle += steps;
 
@@ -45,8 +47,8 @@ static void display() {
     if (now - lastFrameTime >= 1000) {
         float secs = (now - lastFrameTime) / 1000.f;
         char title[96];
-        snprintf(title, sizeof(title), "SPH - %.1f FPS, %.0f steps/s",
-                 frames / secs, stepsSinceTitle / secs);
+        snprintf(title, sizeof(title), "%s - %.1f FPS, %.0f steps/s",
+                 gMode, frames / secs, stepsSinceTitle / secs);
         glutSetWindowTitle(title);
         frames = 0;
         stepsSinceTitle = 0;
@@ -56,19 +58,35 @@ static void display() {
 
 static void idle() { glutPostRedisplay(); }
 
-static SPH_sim* makeSim(bool useCuda) {
-    if (useCuda) return new CudaRenderer(kNumParticles, kSeed);
+static SPH_sim* makeSim(bool useCuda, bool usePBF) {
+    if (useCuda) return new CudaRenderer(kNumParticles, kSeed, 1.f, usePBF);
     return new RefRenderer(kNumParticles, kSeed);
 }
 
+static bool hasFlag(int argc, char** argv, const char* flag) {
+    for (int i = 2; i < argc; i++)
+        if (strcmp(argv[i], flag) == 0) return true;
+    return false;
+}
+
+//   ./render <ref|cuda> [pbf] [--stream]
+//   ./render --bench N BOXSCALE STEPS
 int main(int argc, char** argv) {
     if (argc > 4 && strcmp(argv[1], "--bench") == 0)
         return runBenchmark(atoi(argv[2]), atof(argv[3]), atoi(argv[4]));
 
     bool useCuda = (argc > 1 && strcmp(argv[1], "cuda") == 0);
+    bool usePBF = hasFlag(argc, argv, "pbf");
+    // TODO add it to ref sim soon!
+    if (usePBF && !useCuda) {
+        fprintf(stderr, "pbf is only implemented in the cuda sim\n");
+        return 1;
+    }
+    if (usePBF) { gDt = kDtPBF; gMode = "PBF"; }
+    gStepper = FixedStepper(gDt);
 
-    if (argc > 2 && strcmp(argv[2], "--stream") == 0)   // headless, see stream.cpp
-        return runStream(makeSim(useCuda));
+    if (hasFlag(argc, argv, "--stream"))   // headless, see stream.cpp
+        return runStream(makeSim(useCuda, usePBF), gDt);
 
     // Create gl context
     glutInit(&argc, argv);
@@ -93,7 +111,7 @@ int main(int argc, char** argv) {
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
 
     // Create sim and vbo
-    gSim = makeSim(useCuda);
+    gSim = makeSim(useCuda, usePBF);
 
     glGenBuffers(1, &vbo);
     glBindBuffer(GL_ARRAY_BUFFER, vbo);

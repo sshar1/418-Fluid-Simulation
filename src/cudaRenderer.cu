@@ -304,6 +304,14 @@ void CudaRenderer::step(float dt) {
     cudaCheck(cudaGetLastError());
 }
 
+// Randomize the direction of pbf force for particles i and j (indices)
+__device__ inline float4 overlapDir(int i, int j) {
+    unsigned a = min(i, j), b = max(i, j);
+    float ang = ((a * 73856093u ^ b * 19349663u) % 6283u) * 0.001f;
+    float s = i < j ? 1.f : -1.f;
+    return make_float4(s * cosf(ang), s * sinf(ang), 0.f, 0.f);
+}
+
 __global__ void kernelLambda(const float4* pos, float* lambdas, float* densities, float* maxErr,
                              Grid grid, const int* cellStart, int n) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -318,10 +326,14 @@ __global__ void kernelLambda(const float4* pos, float* lambdas, float* densities
         float4 d = pos[j] - p;
         float dst2 = dot(d, d);
         density += smoothingKernel(kSmoothingRadius, dst2);
-        if (dst2 <= __FLT_EPSILON__) return;
 
-        float dst = sqrtf(dst2);
-        float4 dir = d / dst;
+        float dst; float4 dir;
+        if (dst2 <= __FLT_EPSILON__) {
+            if (j == i) return; // No gradient at self
+            dst = 0.f; dir = overlapDir(i, j);  // exact overlap: push apart anyway
+        } else {
+            dst = sqrtf(dst2); dir = d / dst;
+        }
         float4 g = -smoothingKernelDerivative(kSmoothingRadius, dst) * dir / kTargetDensity;
         gradI += g;
         sumGradSq += dot(g, g);
@@ -345,10 +357,14 @@ __global__ void kernelDeltaX(const float4* pos, const float* lambdas, float4* pr
     grid.forEachNeighbor(p.x, p.y, cellStart, [&](int j) {
         float4 d = pos[j] - p;
         float dst2 = dot(d, d);
-        if (dst2 <= __FLT_EPSILON__) return;
 
-        float dst = sqrtf(dst2);
-        float4 dir = d / dst;
+        float dst; float4 dir;
+        if (dst2 <= __FLT_EPSILON__) {
+            if (j == i) return;                 // self: no gradient
+            dst = 0.f; dir = overlapDir(i, j);  // exact overlap: push apart anyway
+        } else {
+            dst = sqrtf(dst2); dir = d / dst;
+        }
         float4 gradW = -smoothingKernelDerivative(kSmoothingRadius, dst) * dir;
         delta += (lambdaI + lambdas[j]) * gradW;
     });

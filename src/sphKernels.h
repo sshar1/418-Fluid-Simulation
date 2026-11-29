@@ -19,6 +19,28 @@ HOST_DEVICE inline float smoothingKernelDerivative(float radius, float dst) {
     return (dst - radius) * kSpikyDerivNorm;
 }
 
+HOST_DEVICE inline float nearDensityKernel(float radius, float dst2) {
+    float dst = sqrtf(dst2);
+    if (dst >= radius) return 0;
+    float v = radius - dst;
+    return v * v * v * kNearNorm;
+}
+
+HOST_DEVICE inline float nearDensityKernelDerivative(float radius, float dst) {
+    if (dst >= radius) return 0;
+    float v = radius - dst;
+    return -v * v * kNearDerivNorm;
+}
+
+// No target density, so near pressure is never negative: it only ever pushes apart
+HOST_DEVICE inline float nearDensityToPressure(float nearDensity) {
+    return kNearPressureMult * nearDensity;
+}
+
+HOST_DEVICE inline float calculateSharedNearPressure(float nearDensity1, float nearDensity2) {
+    return (nearDensityToPressure(nearDensity1) + nearDensityToPressure(nearDensity2)) / 2;
+}
+
 // Poly6 kernel, as in Sebastian's viscosity. Smooth and flat near d = 0, so very
 // close neighbors don't dominate. Takes the squared distance, so no sqrt.
 HOST_DEVICE inline float viscositySmoothingKernel(float radius, float dst2) {

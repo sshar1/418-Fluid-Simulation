@@ -9,8 +9,9 @@ private:
     float* positions;       // n * float4
     float* velocities;      // n * float4
     float* densities;       // n * float
-    float* predictedPos;    // n * float
-    float* predPosTmp;      // n * float
+    float* nearDensities;   // n * float
+    float* predictedPos;    // n * float4
+    float* predPosTmp;      // n * float4
     float* posTmp;
     float* velTmp;
     int* cellStart;

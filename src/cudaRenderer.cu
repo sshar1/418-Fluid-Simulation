@@ -32,7 +32,7 @@
 
 CudaRenderer::CudaRenderer(int numParticles, unsigned int seed, float boxScale)
     : SPH_sim(seed, boxScale), numParticles(numParticles),
-      positions(nullptr), velocities(nullptr), densities(nullptr), predictedPos(nullptr),
+      positions(nullptr), velocities(nullptr), densities(nullptr), nearDensities(nullptr), predictedPos(nullptr),
       posTmp(nullptr), velTmp(nullptr), predPosTmp(nullptr), cellStart(nullptr), rank(nullptr), vboResource(nullptr) {}
 
 CudaRenderer::~CudaRenderer() {
@@ -40,6 +40,7 @@ CudaRenderer::~CudaRenderer() {
     cudaFree(positions);
     cudaFree(velocities);
     cudaFree(densities);
+    cudaFree(nearDensities);
     cudaFree(predictedPos);
     cudaFree(posTmp);
     cudaFree(velTmp);
@@ -89,6 +90,7 @@ void CudaRenderer::setup(unsigned int vbo) {
     cudaCheck(cudaMalloc(&positions, numParticles * sizeof(float4)));
     cudaCheck(cudaMalloc(&velocities, numParticles * sizeof(float4)));
     cudaCheck(cudaMalloc(&densities, numParticles * sizeof(float)));
+    cudaCheck(cudaMalloc(&nearDensities, numParticles * sizeof(float)));
     cudaCheck(cudaMalloc(&predictedPos, numParticles * sizeof(float4)));
     cudaCheck(cudaMalloc(&posTmp, numParticles * sizeof(float4)));
     cudaCheck(cudaMalloc(&velTmp, numParticles * sizeof(float4)));
@@ -98,18 +100,22 @@ void CudaRenderer::setup(unsigned int vbo) {
     cudaCheck(cudaMemcpy(positions, pos.data(), numParticles * sizeof(float4), cudaMemcpyHostToDevice));
     cudaCheck(cudaMemcpy(velocities, vel.data(), numParticles * sizeof(float4), cudaMemcpyHostToDevice));
     cudaCheck(cudaMemset(densities, 0, numParticles * sizeof(float)));
+    cudaCheck(cudaMemset(nearDensities, 0, numParticles * sizeof(float)));
 
     cudaCheck(cudaGraphicsGLRegisterBuffer(&vboResource, vbo, cudaGraphicsMapFlagsWriteDiscard));
 }
 
-__device__ float calculateDensity(const float4* positions, float4 pos, Grid grid, const int* cellStart) {
-    float density = 0.f;
+// Returns (density, near density), both from one pass over the neighbors
+__device__ float2 calculateDensity(const float4* positions, float4 pos, Grid grid, const int* cellStart) {
+    float density = 0.f, nearDensity = 0.f;
     grid.forEachNeighbor(pos.x, pos.y, cellStart, [&](int particle) {
         float4 d = positions[particle] - pos;
-        density += smoothingKernel(kSmoothingRadius, dot(d, d));
+        float dst2 = dot(d, d);
+        density     += smoothingKernel(kSmoothingRadius, dst2);
+        nearDensity += nearDensityKernel(kSmoothingRadius, dst2);
     });
 
-    return density;
+    return make_float2(density, nearDensity);
 }
 
 __device__ float3 calculateViscosityForce(const float4* positions, const float4* velocities, int particleIndex, Grid grid, const int* cellStart) {
@@ -146,9 +152,11 @@ __device__ float3 calculateDensityGradient(const float4* positions, float4 pos, 
 }
 
 // A = summation {A_j / p_j * ∇W} = summation {∇W}
-__device__ float4 calculatePressureForce(const float4* positions, float4 pos, float* densities, int particle, Grid grid, const int* cellStart) {
+__device__ float4 calculatePressureForce(const float4* positions, float4 pos, const float* densities, const float* nearDensities,
+                                         int particle, Grid grid, const int* cellStart) {
     float4 pressure = make_float4(0.f, 0.f, 0.f, 0.f);
     float myDensity = densities[particle];
+    float myNearDensity = nearDensities[particle];
     grid.forEachNeighbor(pos.x, pos.y, cellStart, [&](int i) {
         float4 d = positions[i] - pos;
 
@@ -162,6 +170,11 @@ __device__ float4 calculatePressureForce(const float4* positions, float4 pos, fl
         float sharedPressure = calculateSharedPressure(myDensity, densityNeighbor);
 
         pressure += sharedPressure * dir * smoothingKernelDerivative(kSmoothingRadius, dst) / densityNeighbor;
+
+        // Near pressure which is alwasy repulsive
+        float nearDensityNeighbor = nearDensities[i];
+        float sharedNearPressure = calculateSharedNearPressure(myNearDensity, nearDensityNeighbor);
+        pressure += sharedNearPressure * dir * nearDensityKernelDerivative(kSmoothingRadius, dst) / nearDensityNeighbor;
     });
 
     // float3 res = make_float3(pressure.x, pressure.y, pressure.z);
@@ -169,21 +182,24 @@ __device__ float4 calculatePressureForce(const float4* positions, float4 pos, fl
     return pressure;
 }
 
-__global__ void kernelDensities(const float4* pos, float* densities, Grid grid, const int* cellStart, int n) {
+__global__ void kernelDensities(const float4* pos, float* densities, float* nearDensities, Grid grid, const int* cellStart, int n) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
 
-    densities[i] = calculateDensity(pos, pos[i], grid, cellStart);
+    float2 d = calculateDensity(pos, pos[i], grid, cellStart);
+    densities[i] = d.x;
+    nearDensities[i] = d.y;
 }
 
-__global__ void kernelPressures(float4* pos, float4* vel, float* densities, Grid grid, const int* cellStart, int n, float dt) {
+__global__ void kernelPressures(float4* pos, float4* vel, const float* densities, const float* nearDensities,
+                                Grid grid, const int* cellStart, int n, float dt) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
 
     float4 p = pos[i];
 
     // Apply pressure forces
-    float4 pressureForce = calculatePressureForce(pos, p, densities, i, grid, cellStart);
+    float4 pressureForce = calculatePressureForce(pos, p, densities, nearDensities, i, grid, cellStart);
     float4 pressureAccel = pressureForce / densities[i];
     vel[i] += pressureAccel * dt;
 }
@@ -274,8 +290,8 @@ void CudaRenderer::step(float dt) {
     kernelPredict<<<blocks, threads>>>((float4*)positions, (float4*)velocities, (float4*)predictedPos, numParticles, dt);
     buildGrid(); // TODO may be appropriate to only build grid once per display step than sim step, or only build once every k*dt seconds
 
-    kernelDensities<<<blocks, threads>>>((float4*)predictedPos, densities, grid, cellStart, numParticles);
-    kernelPressures<<<blocks, threads>>>((float4*)predictedPos, (float4*)velocities, densities, grid, cellStart, numParticles, dt);
+    kernelDensities<<<blocks, threads>>>((float4*)predictedPos, densities, nearDensities, grid, cellStart, numParticles);
+    kernelPressures<<<blocks, threads>>>((float4*)predictedPos, (float4*)velocities, densities, nearDensities, grid, cellStart, numParticles, dt);
     kernelViscosity<<<blocks, threads>>>((float4*)predictedPos, (float4*)velocities, (float4*)velTmp, grid, cellStart, numParticles, dt);
     std::swap(velocities, velTmp);
     kernelStep<<<blocks, threads>>>((float4*)positions, (float4*)velocities, densities, grid, numParticles, dt);

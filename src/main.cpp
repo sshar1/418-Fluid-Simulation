@@ -18,6 +18,7 @@ static SPH_sim* gSim = nullptr;
 static GLuint vbo = 0;
 static float gDt = kDt;          // kDtPBF when run with "pbf"
 static const char* gMode = "SPH";
+static bool gUseGS = false;
 static FixedStepper gStepper;
 static int frames = 0;
 static int stepsSinceTitle = 0;
@@ -64,7 +65,7 @@ static void display() {
 static void idle() { glutPostRedisplay(); }
 
 static SPH_sim* makeSim(bool useCuda, bool usePBF) {
-    if (useCuda) return new CudaRenderer(kNumParticles, kSeed, 1.f, usePBF);
+    if (useCuda) return new CudaRenderer(kNumParticles, kSeed, 1.f, usePBF, gUseGS);
     return new RefRenderer(kNumParticles, kSeed);
 }
 
@@ -96,7 +97,8 @@ int main(int argc, char** argv) {
         fprintf(stderr, "pbf is only implemented in the cuda sim\n");
         return 1;
     }
-    if (usePBF) { gDt = kDtPBF; gMode = "PBF"; }
+    gUseGS = usePBF && hasFlag(argc, argv, "gs");
+    if (usePBF) { gDt = kDtPBF; gMode = gUseGS ? "PBF-GS" : "PBF"; }
     gStepper = FixedStepper(gDt);
     // stderr: in --stream mode stdout is the frame stream
     fprintf(stderr, "render: %s sim, %s, dt = 1/%.0f s\n", useCuda ? "cuda" : "ref (CPU)", gMode, 1.f / gDt);

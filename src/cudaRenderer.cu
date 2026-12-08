@@ -30,10 +30,10 @@
 
 ////////////////////////////////////////////////////////////////////////////////////////
 
-CudaRenderer::CudaRenderer(int numParticles, unsigned int seed, float boxScale, bool usePBF)
+CudaRenderer::CudaRenderer(int numParticles, unsigned int seed, float boxScale, bool usePBF, bool useGS)
     : SPH_sim(seed, boxScale), numParticles(numParticles),
       positions(nullptr), velocities(nullptr), densities(nullptr), nearDensities(nullptr), predictedPos(nullptr),
-      posTmp(nullptr), velTmp(nullptr), predPosTmp(nullptr), lambdas(nullptr), dMaxErr(nullptr), cellStart(nullptr), rank(nullptr), vboResource(nullptr), usePBF(usePBF) {}
+      posTmp(nullptr), velTmp(nullptr), predPosTmp(nullptr), lambdas(nullptr), dMaxErr(nullptr), cellStart(nullptr), rank(nullptr), vboResource(nullptr), usePBF(usePBF), useGS(useGS) {}
 
 CudaRenderer::~CudaRenderer() {
     if (vboResource) cudaGraphicsUnregisterResource(vboResource);
@@ -385,6 +385,93 @@ __global__ void kernelDeltaX(const float4* pos, const float* lambdas, float4* pr
     predOut[i] = q;
 }
 
+__global__ void kernelGSColor(float4* pos, float* densities, float* maxErr,
+                              Grid grid, const int* cellStart, int color) {
+    int ox = color % 3, oy = color / 3;
+    int cellsX = (grid.cols - ox + 2) / 3, cellsY = (grid.rows - oy + 2) / 3;
+    int t = (blockIdx.x * blockDim.x + threadIdx.x) / 32, lane = threadIdx.x % 32;
+    if (t >= cellsX * cellsY) return;
+    int cx = (t % cellsX) * 3 + ox, cy = (t / cellsX) * 3 + oy;
+    int cell = cy * grid.cols + cx;
+    const float hx = grid.boundsW / 2 - kParticleRadius, hy = grid.boundsH / 2 - kParticleRadius;
+
+    int segStart[3], segLen[3];
+    for (int r = 0; r < 3; r++) {
+        int row = cy - 1 + r;
+        if (row < 0 || row >= grid.rows) { segStart[r] = segLen[r] = 0; continue; }
+        int x0 = Grid::clampCell(cx - 1, grid.cols), x1 = Grid::clampCell(cx + 1, grid.cols);
+        segStart[r] = cellStart[row * grid.cols + x0];
+        segLen[r] = cellStart[row * grid.cols + x1 + 1] - segStart[r];
+    }
+    int total = segLen[0] + segLen[1] + segLen[2];
+    auto forMyNeighbors = [&](auto f) {
+        for (int k = lane; k < total; k += 32)
+            f(k < segLen[0] ? segStart[0] + k
+              : k < segLen[0] + segLen[1] ? segStart[1] + k - segLen[0]
+              : segStart[2] + k - segLen[0] - segLen[1]);
+    };
+
+    for (int i = cellStart[cell]; i < cellStart[cell + 1]; i++) {
+        const float4 p = pos[i];
+        auto gradOf = [&](int j, float4& g) {
+            float4 d = pos[j] - p;
+            float dst2 = dot(d, d);
+            float dst; float4 dir;
+            if (dst2 <= __FLT_EPSILON__) {
+                if (j == i) return false;
+                dst = 0.f; dir = overlapDir(i, j);
+            } else {
+                dst = sqrtf(dst2); dir = d / dst;
+            }
+            g = -smoothingKernelDerivative(kSmoothingRadius, dst) * dir / kTargetDensity;
+            return true;
+        };
+
+        float density = 0.f, sumGradSq = 0.f;
+        float4 gradI = make_float4(0.f, 0.f, 0.f, 0.f);
+        forMyNeighbors([&](int j) {
+            float4 d = pos[j] - p;
+            density += smoothingKernel(kSmoothingRadius, dot(d, d));
+            float4 g;
+            if (!gradOf(j, g)) return;
+            gradI += g;
+            sumGradSq += dot(g, g);
+        });
+        for (int off = 16; off > 0; off /= 2) {
+            density   += __shfl_xor_sync(0xffffffff, density, off);
+            sumGradSq += __shfl_xor_sync(0xffffffff, sumGradSq, off);
+            gradI.x   += __shfl_xor_sync(0xffffffff, gradI.x, off);
+            gradI.y   += __shfl_xor_sync(0xffffffff, gradI.y, off);
+            gradI.z   += __shfl_xor_sync(0xffffffff, gradI.z, off);
+        }
+
+        float C = fmaxf(density / kTargetDensity - 1.f, 0.f);
+        if (lane == 0) {
+            densities[i] = density;
+            atomicMax((int*)maxErr, __float_as_int(C));
+        }
+        if (C == 0.f) continue;
+        float lambda = -C / (dot(gradI, gradI) + sumGradSq + kPBFRelaxation);
+
+        forMyNeighbors([&](int j) {
+            float4 g;
+            if (!gradOf(j, g)) return;
+            float4 q = pos[j] - lambda * g;
+            q.x = fminf(fmaxf(q.x, -hx), hx);
+            q.y = fminf(fmaxf(q.y, -hy), hy);
+            pos[j] = q;
+        });
+        __syncwarp();
+        if (lane == 0) {
+            float4 q = p + lambda * gradI;
+            q.x = fminf(fmaxf(q.x, -hx), hx);
+            q.y = fminf(fmaxf(q.y, -hy), hy);
+            pos[i] = q;
+        }
+        __syncwarp();
+    }
+}
+
 // For PBF
 __global__ void kernelUpdateVelocity(float4* pos, const float4* pred, float4* vel, int n, float dt) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -410,9 +497,16 @@ void CudaRenderer::stepPBF(float dt) {
 
     for (int it = 0; it < kMaxIters; it++) {
         cudaMemset(dMaxErr, 0, sizeof(float));
-        kernelLambda<<<blocks, threads>>>((float4*)predictedPos, lambdas, densities, dMaxErr, grid, cellStart, numParticles);   // ρ_i, C_i, λ_i, max C_i
-        kernelDeltaX<<<blocks, threads>>>((float4*)predictedPos, lambdas, (float4*)predPosTmp, grid, cellStart, numParticles); // x*_new = clamp(x* + Δx)
-        std::swap(predictedPos, predPosTmp);
+        if (useGS) {
+            for (int color = 0; color < 9; color++) {
+                int cells = ((grid.cols - color % 3 + 2) / 3) * ((grid.rows - color / 3 + 2) / 3);
+                kernelGSColor<<<(cells * 32 + 127) / 128, 128>>>((float4*)predictedPos, densities, dMaxErr, grid, cellStart, color);
+            }
+        } else {
+            kernelLambda<<<blocks, threads>>>((float4*)predictedPos, lambdas, densities, dMaxErr, grid, cellStart, numParticles);
+            kernelDeltaX<<<blocks, threads>>>((float4*)predictedPos, lambdas, (float4*)predPosTmp, grid, cellStart, numParticles);
+            std::swap(predictedPos, predPosTmp);
+        }
 
         float maxErr;
         cudaMemcpy(&maxErr, dMaxErr, sizeof(float), cudaMemcpyDeviceToHost);   // syncs

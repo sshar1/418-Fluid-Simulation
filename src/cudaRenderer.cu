@@ -155,6 +155,14 @@ __device__ float3 calculateDensityGradient(const float4* positions, float4 pos, 
     return res; 
 }
 
+// Direction to push apart two particles at the same spot (i, j are indices).
+__device__ inline float4 overlapDir(int i, int j) {
+    unsigned a = min(i, j), b = max(i, j);
+    float ang = ((a * 73856093u ^ b * 19349663u) % 6283u) * 0.001f;
+    float s = i < j ? 1.f : -1.f;
+    return make_float4(s * cosf(ang), s * sinf(ang), 0.f, 0.f);
+}
+
 // A = summation {A_j / p_j * ∇W} = summation {∇W}
 __device__ float4 calculatePressureForce(const float4* positions, float4 pos, const float* densities, const float* nearDensities,
                                          int particle, Grid grid, const int* cellStart) {
@@ -162,13 +170,17 @@ __device__ float4 calculatePressureForce(const float4* positions, float4 pos, co
     float myDensity = densities[particle];
     float myNearDensity = nearDensities[particle];
     grid.forEachNeighbor(pos.x, pos.y, cellStart, [&](int i) {
+        // Skip self by index, not by distance. Skipping every neighbor within
+        // sqrt(FLT_EPSILON) left close pairs with no force between them: they then
+        // moved as one particle forever and pushed the fluid out into a ring.
+        if (i == particle) return;
+
         float4 d = positions[i] - pos;
-
         float dst_squared = dot(d, d);
-        if (dst_squared <= __FLT_EPSILON__) return;
 
-        float dst = sqrt(dst_squared);
-        float4 dir = d / dst;
+        float dst; float4 dir;
+        if (dst_squared > 0.f) { dst = sqrtf(dst_squared); dir = d / dst; }
+        else                   { dst = 0.f; dir = overlapDir(particle, i); }  // exact overlap: push apart anyway
 
         float densityNeighbor = densities[i];
         float sharedPressure = calculateSharedPressure(myDensity, densityNeighbor);
@@ -302,14 +314,6 @@ void CudaRenderer::step(float dt) {
     std::swap(velocities, velTmp);
     kernelStep<<<blocks, threads>>>((float4*)positions, (float4*)velocities, densities, grid, numParticles, dt);
     cudaCheck(cudaGetLastError());
-}
-
-// Randomize the direction of pbf force for particles i and j (indices)
-__device__ inline float4 overlapDir(int i, int j) {
-    unsigned a = min(i, j), b = max(i, j);
-    float ang = ((a * 73856093u ^ b * 19349663u) % 6283u) * 0.001f;
-    float s = i < j ? 1.f : -1.f;
-    return make_float4(s * cosf(ang), s * sinf(ang), 0.f, 0.f);
 }
 
 __global__ void kernelLambda(const float4* pos, float* lambdas, float* densities, float* maxErr,

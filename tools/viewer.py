@@ -3,10 +3,11 @@
 
     ssh ghcXX 'cd .../src && ./render cuda --stream' | python3 tools/viewer.py
 
-Frame format (little-endian, world units), written by src/stream.cpp:
-    uint32 magic 'SPH3' | uint32 n | float32 boundsW | float32 boundsH
-    | float32 radius | float32 xyzw[4n] | uint8 rgba[4n]
-The sim box is centred on the origin; the canvas is sized to its aspect ratio.
+Frame format (little-endian), written by src/stream.cpp:
+    uint32 magic 'SPH4' | uint32 n | float32 boundsW | float32 boundsH
+    | float32 radius | uint16 xy[2n] | uint16 rgb565[n]
+x and y are fixed point across the box (0 = left/bottom wall, 65535 = right/top);
+bounds and radius are in world units. The canvas is sized to the box's aspect ratio.
 Only the newest frame is kept, so a slow browser never stalls the sim.
 """
 import struct, sys, threading, webbrowser
@@ -14,8 +15,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = 8418
 HDR = struct.Struct("<IIfff")
-MAGIC = 0x33485053   # "SPH3"
-BYTES_PER_PARTICLE = 16 + 4   # float32 xyzw + uint8 rgba
+MAGIC = 0x34485053   # "SPH4"
+BYTES_PER_PARTICLE = 4 + 2   # uint16 x, y + uint16 rgb565
 latest, frame_id, done = None, 0, False
 cond = threading.Condition()
 
@@ -65,20 +66,21 @@ function draw() {
   const dpr = window.devicePixelRatio || 1;
   const W = Math.round(cv.clientWidth * dpr), H = Math.round(W * bh / bw), k = W / bw;   // k = px per world unit
   if (cv.width !== W || cv.height !== H) { cv.width = W; cv.height = H; }
-  const r = Math.max(0.5, dv.getFloat32(16, true) * k), p = new Float32Array(pending, HDR, 4 * n);
-  const col = new Uint32Array(pending, HDR + 16 * n, n);   // rgba bytes as little-endian uint32
+  const r = Math.max(0.5, dv.getFloat32(16, true) * k), q = new Uint16Array(pending, HDR, 2 * n);
+  const col = new Uint16Array(pending, HDR + 4 * n, n);   // rgb565
+  const sx = bw * k / 65535, sy = bh * k / 65535, top = bh * k;   // fixed point -> canvas px
   pending = null;
   ctx.fillStyle = '#000'; ctx.fillRect(0, 0, W, H);
   // One path per distinct colour, so there are only a few fill() calls per frame
   const paths = new Map();
   for (let i = 0; i < n; i++) {
-    const x = (p[4*i] + bw / 2) * k, y = (bh / 2 - p[4*i+1]) * k;
+    const x = q[2*i] * sx, y = top - q[2*i+1] * sy;
     let path = paths.get(col[i]);
     if (!path) paths.set(col[i], path = new Path2D());
     path.moveTo(x + r, y); path.arc(x, y, r, 0, 2 * Math.PI);
   }
   for (const [c, path] of paths) {
-    ctx.fillStyle = `rgb(${c & 255},${(c >>> 8) & 255},${(c >>> 16) & 255})`;
+    ctx.fillStyle = `rgb(${(c >>> 11) * 255 / 31 | 0},${((c >>> 5) & 63) * 255 / 63 | 0},${(c & 31) * 255 / 31 | 0})`;
     ctx.fill(path);
   }
   frames++;
@@ -94,7 +96,7 @@ requestAnimationFrame(draw);
     if (done) break;
     const t = new Uint8Array(acc.length + value.length); t.set(acc); t.set(value, acc.length); acc = t;
     while (acc.length >= HDR) {
-      const size = HDR + 20 * new DataView(acc.buffer, acc.byteOffset).getUint32(4, true);
+      const size = HDR + 6 * new DataView(acc.buffer, acc.byteOffset).getUint32(4, true);
       if (acc.length < size) break;
       pending = acc.slice(0, size).buffer; acc = acc.slice(size);
     }

@@ -4,20 +4,35 @@
 //
 // Instead of a GLUT window, this creates an offscreen OpenGL context on the GPU
 // with EGL, so the sims (including CUDA-GL interop) run completely unchanged.
-// After each frame the VBO is read back and written to stdout as (all in world
-// units; the viewer maps the box to its canvas):
+// After each frame the VBO is read back, packed, and written to stdout as
+// (little-endian):
 //
-//   uint32 magic 'SPH3' | uint32 n | float32 boundsW | float32 boundsH
-//   | float32 radius | float32 xyzw[4n] | uint8 rgba[4n]
+//   uint32 magic 'SPH4' | uint32 n | float32 boundsW | float32 boundsH
+//   | float32 radius | uint16 xy[2n] | uint16 rgb565[n]
 //
-// Everything after the header is the VBO byte-for-byte (layout in SPH_sim.h).
+// x and y are fixed point across the box: 0 is the left/bottom wall and 65535
+// the right/top, so ~0.001 world units, far below a pixel. That is 6 bytes per
+// particle instead of the VBO's 20 (float4 xyzw + RGBA, where z, w and alpha
+// never change in 2D). The network is the bottleneck, so this is what sets the
+// frame rate. The sims keep their float4s: only this wire format is 2D, and 3D
+// just needs a z here (or a projection to screen space).
+//
+// Frames are sent from a separate thread, so a slow link never slows the sim
+// down: it keeps running in real time, and the sender always sends the newest
+// frame and drops any it didn't get to.
 //
 // All other output (printf in the sims, etc.) is redirected to stderr.
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdint.h>
+#include <string.h>
+#include <math.h>
 #include <unistd.h>
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <mutex>
 #include <thread>
 #include <vector>
 
@@ -27,8 +42,8 @@
 #include "simParams.h"
 #include "fixedStepper.h"
 
-static const double kMaxFps = 60.0;       // like vsync; also keeps ssh bandwidth sane
-static const unsigned int kMagic = 0x33485053;   // "SPH3"
+static const double kMaxFps = 60.0;       // like vsync
+static const unsigned int kMagic = 0x34485053;   // "SPH4"
 
 bool makeOffscreenContext() {
     unsetenv("DISPLAY");   // with ssh -X, EGL would otherwise try the forwarded display
@@ -51,6 +66,33 @@ bool makeOffscreenContext() {
     fprintf(stderr, "stream: EGL %s, OpenGL on %s\n",
             eglQueryString(dpy, EGL_VENDOR), (const char*)glGetString(GL_RENDERER));
     return true;
+}
+
+// World coordinate in [-size/2, size/2] -> 0..65535
+static inline uint16_t quantize(float v, float size) {
+    float t = (v / size + 0.5f) * 65535.f + 0.5f;
+    return (uint16_t)fminf(fmaxf(t, 0.f), 65535.f);   // fmaxf also maps NaN to 0
+}
+
+// VBO bytes (layout in SPH_sim.h) -> one frame in the wire format above
+static void packFrame(const unsigned char* vbo, int n, std::vector<unsigned char>& out) {
+    const unsigned int hdr[2] = { kMagic, (unsigned int)n };
+    const float world[3] = { kBoundsW, kBoundsH, kParticleRadius };
+    const size_t hdrBytes = sizeof(hdr) + sizeof(world);
+    out.resize(hdrBytes + 6 * (size_t)n);
+    memcpy(out.data(), hdr, sizeof(hdr));
+    memcpy(out.data() + sizeof(hdr), world, sizeof(world));
+
+    uint16_t* xy  = (uint16_t*)(out.data() + hdrBytes);
+    uint16_t* rgb = xy + 2 * n;
+    const float* pos = (const float*)vbo;
+    const unsigned char* col = vbo + vboColorOffset(n);
+    for (int i = 0; i < n; i++) {
+        xy[2 * i]     = quantize(pos[4 * i],     kBoundsW);
+        xy[2 * i + 1] = quantize(pos[4 * i + 1], kBoundsH);
+        const unsigned char* c = col + 4 * i;
+        rgb[i] = (uint16_t)(((c[0] >> 3) << 11) | ((c[1] >> 2) << 5) | (c[2] >> 3));
+    }
 }
 
 int runStream(SPH_sim* sim, float dt) {
@@ -76,54 +118,89 @@ int runStream(SPH_sim* sim, float dt) {
     glBindBuffer(GL_ARRAY_BUFFER, 0);
     sim->setup(vbo);
 
-    std::vector<unsigned char> frame(bytes);
-    const unsigned int hdr[2] = { kMagic, (unsigned int)n };
-    const float world[3] = { kBoundsW, kBoundsH, kParticleRadius };
+    using Clock = std::chrono::steady_clock;
+    auto secs = [](Clock::duration d) { return std::chrono::duration<double>(d).count(); };
+
+    // Hand-off to the sender: the sim thread swaps each new frame into `latest`
+    // (replacing one the sender hasn't picked up yet), the sender swaps it out.
+    // Buffers just circulate, so nothing is allocated after the first frames.
+    std::mutex m;
+    std::condition_variable cv;
+    std::vector<unsigned char> latest;
+    bool fresh = false;
+    std::atomic<bool> viewerGone(false);
+    std::atomic<int> sentFrames(0);
+    std::atomic<long long> sendMicros(0);
+    std::atomic<size_t> frameBytes(0);
+
+    std::thread sender([&] {
+        std::vector<unsigned char> buf;
+        while (true) {
+            {
+                std::unique_lock<std::mutex> lk(m);
+                cv.wait(lk, [&] { return fresh; });
+                buf.swap(latest);
+                fresh = false;
+            }
+            auto t0 = Clock::now();
+            // Blocks when ssh/the network can't keep up (the pipe fills)
+            if (fwrite(buf.data(), 1, buf.size(), out) != buf.size() || fflush(out) != 0) {
+                viewerGone = true;
+                return;
+            }
+            sendMicros += std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - t0).count();
+            frameBytes = buf.size();
+            sentFrames++;
+        }
+    });
+
+    std::vector<unsigned char> vboCopy(bytes), packed;
     const auto minFrame = std::chrono::duration<double>(1.0 / kMaxFps);
     FixedStepper stepper(dt);   // same real-time stepping as the GLUT window
 
     // Once a second, print to stderr where each frame's time went
-    using Clock = std::chrono::steady_clock;
-    auto secs = [](Clock::duration d) { return std::chrono::duration<double>(d).count(); };
     auto statsStart = Clock::now();
     int statFrames = 0, statSteps = 0;
-    double simSecs = 0, sendSecs = 0;
+    double simSecs = 0;
 
-    while (true) {
+    while (!viewerGone) {
         auto start = Clock::now();
         int steps = stepper.stepsThisFrame();
         for (int s = 0; s < steps; s++) sim->step(dt);
         sim->writeToVBO();
 
         // Kernel launches are async; this readback waits for all of them, so
-        // start -> afterSim covers the whole sim + VBO write + readback.
+        // start -> afterSim covers the whole sim + VBO write + readback + pack.
         glBindBuffer(GL_ARRAY_BUFFER, vbo);
-        glGetBufferSubData(GL_ARRAY_BUFFER, 0, bytes, frame.data());
+        glGetBufferSubData(GL_ARRAY_BUFFER, 0, bytes, vboCopy.data());
         glBindBuffer(GL_ARRAY_BUFFER, 0);
+        packFrame(vboCopy.data(), n, packed);
+        {
+            std::lock_guard<std::mutex> lk(m);
+            latest.swap(packed);
+            fresh = true;
+        }
+        cv.notify_one();
         auto afterSim = Clock::now();
 
-        // Blocks when ssh/the network can't keep up (the pipe fills)
-        fwrite(hdr, sizeof(hdr), 1, out);
-        fwrite(world, sizeof(world), 1, out);
-        fwrite(frame.data(), 1, frame.size(), out);
-        if (fflush(out) != 0) return 0;   // viewer went away
-        auto afterSend = Clock::now();
-
         simSecs += secs(afterSim - start);
-        sendSecs += secs(afterSend - afterSim);
         statFrames++;
         statSteps += steps;
-        double window = secs(afterSend - statsStart);
+        double window = secs(afterSim - statsStart);
         if (window >= 1.0) {
-            fprintf(stderr, "stream: %5.1f frames/s, %4.0f steps/s | per frame: sim %6.2f ms, send %6.2f ms, %zu bytes\n",
-                    statFrames / window, statSteps / window,
-                    1000 * simSecs / statFrames, 1000 * sendSecs / statFrames, sizeof(hdr) + sizeof(world) + bytes);
-            statsStart = afterSend;
+            int sent = sentFrames.exchange(0);
+            long long us = sendMicros.exchange(0);
+            fprintf(stderr, "stream: sim %5.1f frames/s, %4.0f steps/s, %5.2f ms/frame | sent %5.1f frames/s, %6.2f ms/frame, %zu bytes\n",
+                    statFrames / window, statSteps / window, 1000 * simSecs / statFrames,
+                    sent / window, sent ? us / 1000.0 / sent : 0.0, frameBytes.load());
+            statsStart = afterSim;
             statFrames = statSteps = 0;
-            simSecs = sendSecs = 0;
+            simSecs = 0;
         }
 
         auto elapsed = Clock::now() - start;
         if (elapsed < minFrame) std::this_thread::sleep_for(minFrame - elapsed);
     }
+    sender.join();
+    return 0;
 }

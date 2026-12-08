@@ -20,12 +20,13 @@ private:
     int* rank;
     cudaGraphicsResource* vboResource;
     bool usePBF;
+    bool useGS;
 
     void buildGrid();
     void stepPBF(float dt);
 
 public:
-    CudaRenderer(int numParticles, unsigned int seed, float boxScale = 1.f, bool usePBF = false);
+    CudaRenderer(int numParticles, unsigned int seed, float boxScale = 1.f, bool usePBF = false, bool useGS = false);
     ~CudaRenderer();
 
     int  getNumParticles() const override { return numParticles; }

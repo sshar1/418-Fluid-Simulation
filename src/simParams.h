@@ -4,12 +4,13 @@
 constexpr float kDt    = 1.f / 240.f;   // explicit SPH: stiff pressure needs small steps
 constexpr float kDtPBF = 1.f / 60.f;    // PBF: stable at much larger steps
 constexpr int   kMaxStepsPerFrame = 8;
+constexpr double kMaxSimSecsPerFrame = 1.0 / 30.0;   // wall time a frame may spend stepping (see fixedStepper.h)
 constexpr float kTimeScale = 1.f;
 
 // ---- World ----
-constexpr int   kNumParticles   = 50000;
-constexpr float kBoundsW        = 65.f; // 16
-constexpr float kBoundsH        = 36.f;
+constexpr int   kNumParticles   = 100000;
+constexpr float kBoundsW        = 80.f; // 16
+constexpr float kBoundsH        = 50.f;
 constexpr float kParticleRadius = 0.05f;
 
 // ---- Sim Params ----
@@ -21,7 +22,7 @@ constexpr float kPredictLookahead = 1.f / 120.f; // How far ahead to predict pos
 // ---- PBF ----
 constexpr int   kMaxIters        = 10;     // cap on solver iterations per step
 constexpr float kMaxDensityError = 0.01f;  // stop once max C_i < 1% compression
-constexpr float kPBFRelaxation   = 1.f;    // Epsilon in lambda
+constexpr float kPBFRelaxation   = 10.f;    // Epsilon in lambda
 
 // ---- Forces ----
 constexpr float kGravity          = -9.8f;

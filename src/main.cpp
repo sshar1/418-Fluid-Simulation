@@ -1,6 +1,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <chrono>
 
 #include "platformgl.h"
 #include "refRenderer.h"
@@ -24,8 +25,12 @@ static int lastFrameTime = 0;
 
 static void display() {
     int steps = gStepper.stepsThisFrame();
+    auto t0 = std::chrono::steady_clock::now();
     for (int s = 0; s < steps; s++) gSim->step(gDt);
     if (steps > 0) gSim->writeToVBO();
+    // SPH kernels are async, so this undercounts them (the stepper then just
+    // allows more steps, as before). PBF syncs every iteration so it's fine.
+    gStepper.stepsTook(steps, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
     stepsSinceTitle += steps;
 
     const int n = gSim->getNumParticles();
@@ -64,18 +69,27 @@ static SPH_sim* makeSim(bool useCuda, bool usePBF) {
 }
 
 static bool hasFlag(int argc, char** argv, const char* flag) {
-    for (int i = 2; i < argc; i++)
+    for (int i = 1; i < argc; i++)
         if (strcmp(argv[i], flag) == 0) return true;
     return false;
 }
 
-//   ./render <ref|cuda> [pbf] [--stream]
-//   ./render --bench N BOXSCALE STEPS
+static const char* kUsage =
+    "usage: ./render [ref|cuda] [pbf] [--stream]   (any order; default ref)\n"
+    "       ./render --bench N BOXSCALE STEPS\n";
+
 int main(int argc, char** argv) {
     if (argc > 4 && strcmp(argv[1], "--bench") == 0)
         return runBenchmark(atoi(argv[2]), atof(argv[3]), atoi(argv[4]));
 
-    bool useCuda = (argc > 1 && strcmp(argv[1], "cuda") == 0);
+    for (int i = 1; i < argc; i++) {
+        const char* a = argv[i];
+        if (strcmp(a, "ref") && strcmp(a, "cuda") && strcmp(a, "pbf") && strcmp(a, "--stream")) {
+            fprintf(stderr, "unknown argument '%s'\n%s", a, kUsage);
+            return 1;
+        }
+    }
+    bool useCuda = hasFlag(argc, argv, "cuda");
     bool usePBF = hasFlag(argc, argv, "pbf");
     // TODO add it to ref sim soon!
     if (usePBF && !useCuda) {
@@ -84,6 +98,8 @@ int main(int argc, char** argv) {
     }
     if (usePBF) { gDt = kDtPBF; gMode = "PBF"; }
     gStepper = FixedStepper(gDt);
+    // stderr: in --stream mode stdout is the frame stream
+    fprintf(stderr, "render: %s sim, %s, dt = 1/%.0f s\n", useCuda ? "cuda" : "ref (CPU)", gMode, 1.f / gDt);
 
     if (hasFlag(argc, argv, "--stream"))   // headless, see stream.cpp
         return runStream(makeSim(useCuda, usePBF), gDt);

@@ -182,6 +182,7 @@ int runStream(SPH_sim* sim, float dt) {
         }
         cv.notify_one();
         auto afterSim = Clock::now();
+        stepper.stepsTook(steps, secs(afterSim - start));   // readback above waited for the GPU
 
         simSecs += secs(afterSim - start);
         statFrames++;

@@ -66,7 +66,7 @@ static void idle() { glutPostRedisplay(); }
 
 static SPH_sim* makeSim(bool useCuda, bool usePBF) {
     if (useCuda) return new CudaRenderer(kNumParticles, kSeed, 1.f, usePBF, gUseGS);
-    return new RefRenderer(kNumParticles, kSeed);
+    return new RefRenderer(kNumParticles, kSeed, 1.f, usePBF, gUseGS);
 }
 
 static bool hasFlag(int argc, char** argv, const char* flag) {
@@ -92,11 +92,6 @@ int main(int argc, char** argv) {
     }
     bool useCuda = hasFlag(argc, argv, "cuda");
     bool usePBF = hasFlag(argc, argv, "pbf");
-    // TODO add it to ref sim soon!
-    if (usePBF && !useCuda) {
-        fprintf(stderr, "pbf is only implemented in the cuda sim\n");
-        return 1;
-    }
     gUseGS = hasFlag(argc, argv, "gs");
     if (gUseGS && !usePBF) {
         fprintf(stderr, "gs (Gauss-Seidel) is a PBF solver: use it with pbf\n");

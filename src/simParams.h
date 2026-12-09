@@ -22,7 +22,14 @@ constexpr float kPredictLookahead = 1.f / 120.f; // How far ahead to predict pos
 // ---- PBF ----
 constexpr int   kMaxIters        = 10;     // cap on solver iterations per step
 constexpr float kMaxDensityError = 0.01f;  // stop once max C_i < 1% compression
-constexpr float kPBFRelaxation   = 1.f;    // Epsilon in lambda
+// Epsilon in lambda: shrinks each correction so it doesn't overshoot. Each
+// solver needs its own value:
+//  - Jacobi: all neighbors fix the same crowding at the same time, so full
+//    corrections add up and overshoot. At 1 the fluid never comes to rest.
+//  - Gauss-Seidel: particles take turns and see each other's moves, so it can
+//    take nearly the full correction. 10 only slows its convergence.
+constexpr float kPBFRelaxationJacobi = 10.f;
+constexpr float kPBFRelaxationGS     = 1.f;
 
 // ---- Forces ----
 constexpr float kGravity          = -9.8f;

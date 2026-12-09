@@ -344,7 +344,7 @@ __global__ void kernelLambda(const float4* pos, float* lambdas, float* densities
     });
 
     float C = fmaxf(density / kTargetDensity - 1.f, 0.f);
-    lambdas[i] = -C / (dot(gradI, gradI) + sumGradSq + kPBFRelaxation);
+    lambdas[i] = -C / (dot(gradI, gradI) + sumGradSq + kPBFRelaxationJacobi);
     densities[i] = density;
 
     atomicMax((int*)maxErr, __float_as_int(C));
@@ -480,7 +480,7 @@ __global__ void kernelGSColor(float4* pos, float* densities, float* maxErr,
             __syncwarp();
             continue;
         }
-        float lambda = -C / (dot(gradI, gradI) + sumGradSq + kPBFRelaxation);
+        float lambda = -C / (dot(gradI, gradI) + sumGradSq + kPBFRelaxationGS);
 
         // Set position of all neighbors first
         forMyNeighbors([&](int j) {

@@ -137,23 +137,23 @@ __device__ float3 calculateViscosityForce(const float4* positions, const float4*
 }
 
 // A = summation {A_j / p_j * ∇W} = summation {∇W}
-__device__ float3 calculateDensityGradient(const float4* positions, float4 pos, float* densities, int n) {
-    float4 grad = make_float4(0.f, 0.f, 0.f, 0.f);
-    for (int particle = 0; particle < n; particle++) {
-        float4 d = positions[particle] - pos;
+// __device__ float3 calculateDensityGradient(const float4* positions, float4 pos, float* densities, int n) {
+//     float4 grad = make_float4(0.f, 0.f, 0.f, 0.f);
+//     for (int particle = 0; particle < n; particle++) {
+//         float4 d = positions[particle] - pos;
 
-        float dst_squared = dot(d, d);
-        if (dst_squared <= __FLT_EPSILON__) continue;
+//         float dst_squared = dot(d, d);
+//         if (dst_squared <= __FLT_EPSILON__) continue;
 
-        float dst = sqrt(dst_squared);
-        float4 dir = d / dst;
+//         float dst = sqrt(dst_squared);
+//         float4 dir = d / dst;
 
-        grad += -dir * smoothingKernelDerivative(kSmoothingRadius, dst);
-    }
+//         grad += -dir * smoothingKernelDerivative(kSmoothingRadius, dst);
+//     }
 
-    float3 res = make_float3(grad.x, grad.y, grad.z);
-    return res; 
-}
+//     float3 res = make_float3(grad.x, grad.y, grad.z);
+//     return res; 
+// }
 
 // Direction to push apart two particles at the same spot (i, j are indices).
 __device__ inline float4 overlapDir(int i, int j) {
@@ -287,7 +287,7 @@ __global__ void kernelReorder(const float4* pos, const float4* vel, const float4
 }
 
 void CudaRenderer::buildGrid() {
-    int threads = 256;
+    int threads = kBlockSize;
     int blocks  = (numParticles + threads - 1) / threads;
     int cells   = grid.numCells() + 1;
     cudaCheck(cudaMemset(cellStart, 0, cells * sizeof(int)));
@@ -303,7 +303,7 @@ void CudaRenderer::buildGrid() {
 void CudaRenderer::step(float dt) {
     if (usePBF) { stepPBF(dt); return; }
 
-    int threads = 256;
+    int threads = kBlockSize;
     int blocks  = (numParticles + threads - 1) / threads;
     kernelPredict<<<blocks, threads>>>((float4*)positions, (float4*)velocities, (float4*)predictedPos, numParticles, dt, kPredictLookahead);
     buildGrid(); // TODO may be appropriate to only build grid once per display step than sim step, or only build once every k*dt seconds
@@ -387,23 +387,43 @@ __global__ void kernelDeltaX(const float4* pos, const float* lambdas, float4* pr
 
 __global__ void kernelGSColor(float4* pos, float* densities, float* maxErr,
                               Grid grid, const int* cellStart, int color) {
-    int ox = color % 3, oy = color / 3;
-    int cellsX = (grid.cols - ox + 2) / 3, cellsY = (grid.rows - oy + 2) / 3;
-    int t = (blockIdx.x * blockDim.x + threadIdx.x) / 32, lane = threadIdx.x % 32;
+    // Offset of this color
+    // 6 7 8
+    // 3 4 5
+    // 0 1 2
+    int ox = color % 3;
+    int oy = color / 3;
+
+    // How many cells contain this color
+    int cellsX = (grid.cols - ox + 2) / 3;
+    int cellsY = (grid.rows - oy + 2) / 3;
+
+    // warp number
+    int t = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+    int lane = threadIdx.x % 32;
     if (t >= cellsX * cellsY) return;
-    int cx = (t % cellsX) * 3 + ox, cy = (t / cellsX) * 3 + oy;
+
+    // This warp's specific cell
+    int cx = (t % cellsX) * 3 + ox;
+    int cy = (t / cellsX) * 3 + oy;
     int cell = cy * grid.cols + cx;
     const float hx = grid.boundsW / 2 - kParticleRadius, hy = grid.boundsH / 2 - kParticleRadius;
 
+    // segStart[r] is where row r's particles begin and segLen[r] is how many there are
     int segStart[3], segLen[3];
     for (int r = 0; r < 3; r++) {
         int row = cy - 1 + r;
-        if (row < 0 || row >= grid.rows) { segStart[r] = segLen[r] = 0; continue; }
-        int x0 = Grid::clampCell(cx - 1, grid.cols), x1 = Grid::clampCell(cx + 1, grid.cols);
+        if (row < 0 || row >= grid.rows) { 
+            segStart[r] = segLen[r] = 0; 
+            continue; 
+        }
+        int x0 = Grid::clampCell(cx - 1, grid.cols);
+        int x1 = Grid::clampCell(cx + 1, grid.cols);
         segStart[r] = cellStart[row * grid.cols + x0];
         segLen[r] = cellStart[row * grid.cols + x1 + 1] - segStart[r];
     }
     int total = segLen[0] + segLen[1] + segLen[2];
+
     auto forMyNeighbors = [&](auto f) {
         for (int k = lane; k < total; k += 32)
             f(k < segLen[0] ? segStart[0] + k
@@ -411,6 +431,7 @@ __global__ void kernelGSColor(float4* pos, float* densities, float* maxErr,
               : segStart[2] + k - segLen[0] - segLen[1]);
     };
 
+    // All threads work on the same particle at once
     for (int i = cellStart[cell]; i < cellStart[cell + 1]; i++) {
         const float4 p = pos[i];
         auto gradOf = [&](int j, float4& g) {
@@ -427,6 +448,7 @@ __global__ void kernelGSColor(float4* pos, float* densities, float* maxErr,
             return true;
         };
 
+        // Get density and gradI and sumGradSq, like jacobi
         float density = 0.f, sumGradSq = 0.f;
         float4 gradI = make_float4(0.f, 0.f, 0.f, 0.f);
         forMyNeighbors([&](int j) {
@@ -437,6 +459,8 @@ __global__ void kernelGSColor(float4* pos, float* densities, float* maxErr,
             gradI += g;
             sumGradSq += dot(g, g);
         });
+
+        // Butterfly all-reduce across the warp
         for (int off = 16; off > 0; off /= 2) {
             density   += __shfl_xor_sync(0xffffffff, density, off);
             sumGradSq += __shfl_xor_sync(0xffffffff, sumGradSq, off);
@@ -450,9 +474,15 @@ __global__ void kernelGSColor(float4* pos, float* densities, float* maxErr,
             densities[i] = density;
             atomicMax((int*)maxErr, __float_as_int(C));
         }
-        if (C == 0.f) continue;
+        // if (C == 0.f) continue;
+        if (C == 0.f) {   // nothing pushes it, but it must stay in the box
+            if (lane == 0) { float4 q = p; q.x = fminf(fmaxf(q.x, -hx), hx); q.y = fminf(fmaxf(q.y, -hy), hy); pos[i] = q; }
+            __syncwarp();
+            continue;
+        }
         float lambda = -C / (dot(gradI, gradI) + sumGradSq + kPBFRelaxation);
 
+        // Set position of all neighbors first
         forMyNeighbors([&](int j) {
             float4 g;
             if (!gradOf(j, g)) return;
@@ -462,6 +492,8 @@ __global__ void kernelGSColor(float4* pos, float* densities, float* maxErr,
             pos[j] = q;
         });
         __syncwarp();
+
+        // Now set my position
         if (lane == 0) {
             float4 q = p + lambda * gradI;
             q.x = fminf(fmaxf(q.x, -hx), hx);
@@ -490,7 +522,7 @@ __global__ void kernelUpdateVelocity(float4* pos, const float4* pred, float4* ve
 }
 
 void CudaRenderer::stepPBF(float dt) {
-    int threads = 256;
+    int threads = kBlockSize;
     int blocks  = (numParticles + threads - 1) / threads;
     kernelPredict<<<blocks, threads>>>((float4*)positions, (float4*)velocities, (float4*)predictedPos, numParticles, dt, dt);
     buildGrid(); // TODO may be appropriate to only build grid once per display step than sim step, or only build once every k*dt seconds
@@ -499,8 +531,12 @@ void CudaRenderer::stepPBF(float dt) {
         cudaMemset(dMaxErr, 0, sizeof(float));
         if (useGS) {
             for (int color = 0; color < 9; color++) {
-                int cells = ((grid.cols - color % 3 + 2) / 3) * ((grid.rows - color / 3 + 2) / 3);
-                kernelGSColor<<<(cells * 32 + 127) / 128, 128>>>((float4*)predictedPos, densities, dMaxErr, grid, cellStart, color);
+                int color_cols = ((grid.cols - color % 3 + 2) / 3);
+                int color_rows = ((grid.rows - color / 3 + 2) / 3);
+                int cells = color_cols * color_rows; // Number of cells with this color; aka number of warps to launch
+
+                // One warp per cell, 32 threads work on same particle, but each works on a different neighbor 
+                kernelGSColor<<<(cells * 32 + kGSBlockSize - 1) / kGSBlockSize, kGSBlockSize>>>((float4*)predictedPos, densities, dMaxErr, grid, cellStart, color);
             }
         } else {
             kernelLambda<<<blocks, threads>>>((float4*)predictedPos, lambdas, densities, dMaxErr, grid, cellStart, numParticles);
@@ -540,7 +576,7 @@ void CudaRenderer::writeToVBO() {
 
     // Layout in SPH_sim.h: positions, then colors. The kernel writes the whole
     // buffer, which the WriteDiscard map flag set in setup() requires.
-    int threads = 256;
+    int threads = kBlockSize;
     int blocks  = (numParticles + threads - 1) / threads;
     kernelWriteVBO<<<blocks, threads>>>((float4*)positions, (float4*)velocities, (float4*)vboPtr,
                                         (uchar4*)(vboPtr + vboColorOffset(numParticles)), numParticles);

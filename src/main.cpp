@@ -76,7 +76,7 @@ static bool hasFlag(int argc, char** argv, const char* flag) {
 }
 
 static const char* kUsage =
-    "usage: ./render [ref|cuda] [pbf] [--stream]   (any order; default ref)\n"
+    "usage: ./render [ref|cuda] [pbf [gs]] [--stream]   (any order; default ref)\n"
     "       ./render --bench N BOXSCALE STEPS\n";
 
 int main(int argc, char** argv) {
@@ -85,7 +85,7 @@ int main(int argc, char** argv) {
 
     for (int i = 1; i < argc; i++) {
         const char* a = argv[i];
-        if (strcmp(a, "ref") && strcmp(a, "cuda") && strcmp(a, "pbf") && strcmp(a, "--stream")) {
+        if (strcmp(a, "ref") && strcmp(a, "cuda") && strcmp(a, "pbf") && strcmp(a, "gs") && strcmp(a, "--stream")) {
             fprintf(stderr, "unknown argument '%s'\n%s", a, kUsage);
             return 1;
         }
@@ -97,7 +97,11 @@ int main(int argc, char** argv) {
         fprintf(stderr, "pbf is only implemented in the cuda sim\n");
         return 1;
     }
-    gUseGS = usePBF && hasFlag(argc, argv, "gs");
+    gUseGS = hasFlag(argc, argv, "gs");
+    if (gUseGS && !usePBF) {
+        fprintf(stderr, "gs (Gauss-Seidel) is a PBF solver: use it with pbf\n");
+        return 1;
+    }
     if (usePBF) { gDt = kDtPBF; gMode = gUseGS ? "PBF-GS" : "PBF"; }
     gStepper = FixedStepper(gDt);
     // stderr: in --stream mode stdout is the frame stream

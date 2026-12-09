@@ -22,13 +22,21 @@ constexpr float kPredictLookahead = 1.f / 120.f; // How far ahead to predict pos
 // ---- PBF ----
 constexpr int   kMaxIters        = 10;     // cap on solver iterations per step
 constexpr float kMaxDensityError = 0.01f;  // stop once max C_i < 1% compression
-constexpr float kPBFRelaxation   = 10.f;    // Epsilon in lambda
+constexpr float kPBFRelaxation   = 1.f;    // Epsilon in lambda
 
 // ---- Forces ----
 constexpr float kGravity          = -9.8f;
 constexpr float kCollisionDamping = 0.9f;   // fraction of speed kept after a bounce
 constexpr float kSmoothingRadius  = 0.35f;   // smoothing radius for density
 constexpr float kViscosityStrength = 0.65f;
+
+// ---- CUDA launch ----
+// Threads per block. kBlockSize is for the one-thread-per-particle kernels.
+// kGSBlockSize is for kernelGSColor, which runs one warp per cell.
+constexpr int kBlockSize   = 256;
+constexpr int kGSBlockSize = 128;
+static_assert(kBlockSize % 32 == 0 && kBlockSize <= 1024, "kBlockSize must be a multiple of 32, at most 1024");
+static_assert(kGSBlockSize % 32 == 0 && kGSBlockSize <= 1024, "kernelGSColor needs whole warps: multiple of 32, at most 1024");
 
 // ---- Rendering ----
 constexpr float kColorMaxSpeed = 4.f;      // speed drawn white

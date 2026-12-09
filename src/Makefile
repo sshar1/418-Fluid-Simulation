@@ -53,8 +53,12 @@ $(EXECUTABLE): dirs $(OBJS)
 
 
 
-$(OBJDIR)/%.o: %.cpp
+# Every object also depends on every header: otherwise a header change (e.g. a
+# constructor signature) leaves stale objects and the link fails.
+HEADERS := $(wildcard *.h)
+
+$(OBJDIR)/%.o: %.cpp $(HEADERS)
 		$(CXX) $< $(CXXFLAGS) -c -o $@
 
-$(OBJDIR)/%.o: %.cu
+$(OBJDIR)/%.o: %.cu $(HEADERS)
 		$(NVCC) $< $(NVCCFLAGS) -c -o $@

@@ -284,7 +284,7 @@ void RefRenderer::stepPBF(float dt) {
     predict(dt, dt);
     buildGrid();
 
-    for (int it = 0; it < kMaxIters; it++) {
+    for (int it = 0; it < gMaxIters; it++) {
         float maxErr = useGS ? gaussSeidelIteration() : jacobiIteration();
         if (maxErr < kMaxDensityError) break;
     }

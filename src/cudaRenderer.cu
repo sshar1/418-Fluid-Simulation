@@ -540,7 +540,7 @@ void CudaRenderer::stepPBF(float dt) {
     kernelPredict<<<blocks, threads>>>((float4*)positions, (float4*)velocities, (float4*)predictedPos, numParticles, dt, dt);
     buildGrid(); // TODO may be appropriate to only build grid once per display step than sim step, or only build once every k*dt seconds
 
-    for (int it = 0; it < kMaxIters; it++) {
+    for (int it = 0; it < gMaxIters; it++) {
         cudaMemset(dMaxErr, 0, sizeof(float));
         if (useGS) {
             for (int color = 0; color < 9; color++) {

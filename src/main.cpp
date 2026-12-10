@@ -77,20 +77,23 @@ static bool hasFlag(int argc, char** argv, const char* flag) {
 
 static const char* kUsage =
     "usage: ./render [ref|cuda] [pbf [gs]] [--stream]   (any order; default ref)\n"
-    "       ./render --bench N BOXSCALE STEPS [pbf [gs]] [--skip SECS] [gpu]\n";
+    "       ./render --bench N BOXSCALE STEPS [pbf [gs]] [--skip SECS] [--iters K] [--hz HZ] [quality] [gpu]\n";
 
 int main(int argc, char** argv) {
     if (argc > 4 && strcmp(argv[1], "--bench") == 0) {
-        bool benchPBF = false, benchGS = false, runCPU = true;
-        float skipSecs = 0.f;
+        bool benchPBF = false, benchGS = false, runCPU = true, quality = false;
+        float skipSecs = 0.f, hz = 0.f;
         for (int i = 5; i < argc; i++) {
             if (!strcmp(argv[i], "pbf")) benchPBF = true;
             else if (!strcmp(argv[i], "gs")) benchGS = true;
             else if (!strcmp(argv[i], "gpu")) runCPU = false;
+            else if (!strcmp(argv[i], "quality")) quality = true;
             else if (!strcmp(argv[i], "--skip") && i + 1 < argc) skipSecs = atof(argv[++i]);
+            else if (!strcmp(argv[i], "--iters") && i + 1 < argc) gMaxIters = atoi(argv[++i]);
+            else if (!strcmp(argv[i], "--hz") && i + 1 < argc) hz = atof(argv[++i]);
             else { fprintf(stderr, "unknown bench argument '%s'\n%s", argv[i], kUsage); return 1; }
         }
-        return runBenchmark(atoi(argv[2]), atof(argv[3]), atoi(argv[4]), skipSecs, benchPBF, benchGS, runCPU);
+        return runBenchmark(atoi(argv[2]), atof(argv[3]), atoi(argv[4]), skipSecs, benchPBF, benchGS, runCPU, hz, quality);
     }
 
     for (int i = 1; i < argc; i++) {

@@ -21,6 +21,7 @@ constexpr float kPredictLookahead = 1.f / 120.f; // How far ahead to predict pos
 
 // ---- PBF ----
 constexpr int   kMaxIters        = 10;     // cap on solver iterations per step
+extern int gMaxIters;                      // the cap the solvers use: kMaxIters unless --bench sets --iters
 constexpr float kMaxDensityError = 0.01f;  // stop once max C_i < 1% compression
 // Epsilon in lambda: shrinks each correction so it doesn't overshoot. Each
 // solver needs its own value:

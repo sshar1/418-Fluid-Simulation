@@ -8,6 +8,7 @@
 #include "platformgl.h"          // must come before cuda_gl_interop.h
 #include <cuda_runtime.h>
 #include <cuda_gl_interop.h>
+#include <cuda_profiler_api.h>
 #include <thrust/execution_policy.h>
 #include <thrust/scan.h>
 
@@ -16,6 +17,9 @@
 #include "sphKernels.h"
 #include "colormap.h"
 #include "helper_math.h"
+
+void profilerStart() { cudaProfilerStart(); }
+void profilerStop()  { cudaProfilerStop(); }
 
 // Wrap CUDA API calls: print the error and exit instead of silently continuing.
 #define cudaCheck(call) \
@@ -115,6 +119,7 @@ __device__ float2 calculateDensity(const float4* positions, float4 pos, Grid gri
     grid.forEachNeighbor(pos.x, pos.y, cellStart, [&](int particle) {
         float4 d = positions[particle] - pos;
         float dst2 = dot(d, d);
+        if (dst2 >= kH2) return;   // outside h: adds nothing
         density     += smoothingKernel(kSmoothingRadius, dst2);
         nearDensity += nearDensityKernel(kSmoothingRadius, dst2);
     });
@@ -128,7 +133,9 @@ __device__ float3 calculateViscosityForce(const float4* positions, const float4*
     const float4 vel = velocities[particleIndex];
     grid.forEachNeighbor(pos.x, pos.y, cellStart, [&](int particle) {
         float4 d = positions[particle] - pos;
-        float influence = viscositySmoothingKernel(kSmoothingRadius, dot(d, d));
+        float dst2 = dot(d, d);
+        if (dst2 >= kH2) return;   // outside h: adds nothing, so skip loading its velocity
+        float influence = viscositySmoothingKernel(kSmoothingRadius, dst2);
         float4 vj = velocities[particle];
         viscosity += make_float3(vj.x - vel.x, vj.y - vel.y, vj.z - vel.z) * influence;
     });
@@ -170,27 +177,28 @@ __device__ float4 calculatePressureForce(const float4* positions, float4 pos, co
     float myDensity = densities[particle];
     float myNearDensity = nearDensities[particle];
     grid.forEachNeighbor(pos.x, pos.y, cellStart, [&](int i) {
-        // Skip self by index, not by distance. Skipping every neighbor within
-        // sqrt(FLT_EPSILON) left close pairs with no force between them: they then
-        // moved as one particle forever and pushed the fluid out into a ring.
         if (i == particle) return;
 
         float4 d = positions[i] - pos;
         float dst_squared = dot(d, d);
+        if (dst_squared >= kH2) return;   // outside h: both kernel derivatives are 0
 
+        // One division for the direction, instead of one per float4 component
         float dst; float4 dir;
-        if (dst_squared > 0.f) { dst = sqrtf(dst_squared); dir = d / dst; }
+        if (dst_squared > 0.f) { dst = sqrtf(dst_squared); dir = d * (1.f / dst); }
         else                   { dst = 0.f; dir = overlapDir(particle, i); }  // exact overlap: push apart anyway
 
         float densityNeighbor = densities[i];
         float sharedPressure = calculateSharedPressure(myDensity, densityNeighbor);
 
-        pressure += sharedPressure * dir * smoothingKernelDerivative(kSmoothingRadius, dst) / densityNeighbor;
-
         // Near pressure which is alwasy repulsive
         float nearDensityNeighbor = nearDensities[i];
         float sharedNearPressure = calculateSharedNearPressure(myNearDensity, nearDensityNeighbor);
-        pressure += sharedNearPressure * dir * nearDensityKernelDerivative(kSmoothingRadius, dst) / nearDensityNeighbor;
+
+        // Combine the scalars first, then scale the direction once
+        float scale = sharedPressure * smoothingKernelDerivative(kSmoothingRadius, dst) / densityNeighbor
+                    + sharedNearPressure * nearDensityKernelDerivative(kSmoothingRadius, dst) / nearDensityNeighbor;
+        pressure += dir * scale;
     });
 
     // float3 res = make_float3(pressure.x, pressure.y, pressure.z);
@@ -329,6 +337,7 @@ __global__ void kernelLambda(const float4* pos, float* lambdas, float* densities
         // Calculate density
         float4 d = pos[j] - p;
         float dst2 = dot(d, d);
+        if (dst2 >= kH2) return;   // outside h: adds no density and no gradient
         density += smoothingKernel(kSmoothingRadius, dst2);
 
         float dst; float4 dir;
@@ -336,9 +345,9 @@ __global__ void kernelLambda(const float4* pos, float* lambdas, float* densities
             if (j == i) return; // No gradient at self
             dst = 0.f; dir = overlapDir(i, j);  // exact overlap: push apart anyway
         } else {
-            dst = sqrtf(dst2); dir = d / dst;
+            dst = sqrtf(dst2); dir = d * (1.f / dst);
         }
-        float4 g = -smoothingKernelDerivative(kSmoothingRadius, dst) * dir / kTargetDensity;
+        float4 g = dir * (-smoothingKernelDerivative(kSmoothingRadius, dst) / kTargetDensity);
         gradI += g;
         sumGradSq += dot(g, g);
     });
@@ -361,13 +370,14 @@ __global__ void kernelDeltaX(const float4* pos, const float* lambdas, float4* pr
     grid.forEachNeighbor(p.x, p.y, cellStart, [&](int j) {
         float4 d = pos[j] - p;
         float dst2 = dot(d, d);
+        if (dst2 >= kH2) return;   // outside h: no gradient, so skip loading its lambda
 
         float dst; float4 dir;
         if (dst2 <= __FLT_EPSILON__) {
             if (j == i) return;                 // self: no gradient
             dst = 0.f; dir = overlapDir(i, j);  // exact overlap: push apart anyway
         } else {
-            dst = sqrtf(dst2); dir = d / dst;
+            dst = sqrtf(dst2); dir = d * (1.f / dst);
         }
         float4 gradW = -smoothingKernelDerivative(kSmoothingRadius, dst) * dir;
         delta += (lambdaI + lambdas[j]) * gradW;
@@ -437,14 +447,15 @@ __global__ void kernelGSColor(float4* pos, float* densities, float* maxErr,
         auto gradOf = [&](int j, float4& g) {
             float4 d = pos[j] - p;
             float dst2 = dot(d, d);
+            if (dst2 >= kH2) return false;   // outside h: no gradient (and no write to it)
             float dst; float4 dir;
             if (dst2 <= __FLT_EPSILON__) {
                 if (j == i) return false;
                 dst = 0.f; dir = overlapDir(i, j);
             } else {
-                dst = sqrtf(dst2); dir = d / dst;
+                dst = sqrtf(dst2); dir = d * (1.f / dst);
             }
-            g = -smoothingKernelDerivative(kSmoothingRadius, dst) * dir / kTargetDensity;
+            g = dir * (-smoothingKernelDerivative(kSmoothingRadius, dst) / kTargetDensity);
             return true;
         };
 
@@ -453,7 +464,9 @@ __global__ void kernelGSColor(float4* pos, float* densities, float* maxErr,
         float4 gradI = make_float4(0.f, 0.f, 0.f, 0.f);
         forMyNeighbors([&](int j) {
             float4 d = pos[j] - p;
-            density += smoothingKernel(kSmoothingRadius, dot(d, d));
+            float dst2 = dot(d, d);
+            if (dst2 >= kH2) return;   // outside h: adds no density and no gradient
+            density += smoothingKernel(kSmoothingRadius, dst2);
             float4 g;
             if (!gradOf(j, g)) return;
             gradI += g;

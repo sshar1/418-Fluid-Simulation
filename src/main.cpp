@@ -77,11 +77,21 @@ static bool hasFlag(int argc, char** argv, const char* flag) {
 
 static const char* kUsage =
     "usage: ./render [ref|cuda] [pbf [gs]] [--stream]   (any order; default ref)\n"
-    "       ./render --bench N BOXSCALE STEPS\n";
+    "       ./render --bench N BOXSCALE STEPS [pbf [gs]] [--skip SECS] [gpu]\n";
 
 int main(int argc, char** argv) {
-    if (argc > 4 && strcmp(argv[1], "--bench") == 0)
-        return runBenchmark(atoi(argv[2]), atof(argv[3]), atoi(argv[4]));
+    if (argc > 4 && strcmp(argv[1], "--bench") == 0) {
+        bool benchPBF = false, benchGS = false, runCPU = true;
+        float skipSecs = 0.f;
+        for (int i = 5; i < argc; i++) {
+            if (!strcmp(argv[i], "pbf")) benchPBF = true;
+            else if (!strcmp(argv[i], "gs")) benchGS = true;
+            else if (!strcmp(argv[i], "gpu")) runCPU = false;
+            else if (!strcmp(argv[i], "--skip") && i + 1 < argc) skipSecs = atof(argv[++i]);
+            else { fprintf(stderr, "unknown bench argument '%s'\n%s", argv[i], kUsage); return 1; }
+        }
+        return runBenchmark(atoi(argv[2]), atof(argv[3]), atoi(argv[4]), skipSecs, benchPBF, benchGS, runCPU);
+    }
 
     for (int i = 1; i < argc; i++) {
         const char* a = argv[i];

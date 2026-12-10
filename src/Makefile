@@ -18,7 +18,7 @@ HOSTNAME=$(shell hostname)
 LIBS       :=
 FRAMEWORKS :=
 
-NVCCFLAGS=-O3 -m64 --gpu-architecture compute_61 -ccbin /usr/bin/g++-11
+NVCCFLAGS=-O3 -m64 -arch=sm_75 -ccbin /usr/bin/g++-11
 LIBS += GL glut cudart EGL
 
 LDLIBS  := $(addprefix -l, $(LIBS))

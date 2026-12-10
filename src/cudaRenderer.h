@@ -3,6 +3,11 @@
 
 struct cudaGraphicsResource;
 
+// Mark the part of a run that a profiler should record, for
+// "nsys profile --capture-range=cudaProfilerApi". No-ops otherwise.
+void profilerStart();
+void profilerStop();
+
 class CudaRenderer : public SPH_sim {
 private:
     int numParticles;

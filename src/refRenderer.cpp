@@ -25,13 +25,15 @@ static inline Float4 overlapDir(int i, int j) {
     return {s * cosf(ang), s * sinf(ang), 0.f, 0.f};
 }
 
+// Same as the CUDA kernels: false for self and for neighbors outside h (no gradient)
 static inline bool pbfDir(int i, int j, Float4 d, float& dst, Float4& dir) {
     float dst2 = dot(d, d);
+    if (dst2 >= kH2) return false;
     if (dst2 <= __FLT_EPSILON__) {
         if (j == i) return false;
         dst = 0.f; dir = overlapDir(i, j);
     } else {
-        dst = sqrtf(dst2); dir = d / dst;
+        dst = sqrtf(dst2); dir = d * (1.f / dst);
     }
     return true;
 }
@@ -89,7 +91,9 @@ void RefRenderer::applyViscosity(const std::vector<Float4>& at, float dt) {
         float vx = 0.f, vy = 0.f, vz = 0.f;
         grid.forEachNeighbor(p.x, p.y, cellStart.data(), [&](int j) {
             Float4 d = at[j] - p;
-            float influence = viscositySmoothingKernel(kSmoothingRadius, dot(d, d));
+            float dst2 = dot(d, d);
+            if (dst2 >= kH2) return;   // outside h: adds nothing
+            float influence = viscositySmoothingKernel(kSmoothingRadius, dst2);
             vx += (vel[j].x - v.x) * influence;
             vy += (vel[j].y - v.y) * influence;
             vz += (vel[j].z - v.z) * influence;
@@ -120,6 +124,7 @@ void RefRenderer::stepSPH(float dt) {
         grid.forEachNeighbor(p.x, p.y, cs, [&](int j) {
             Float4 d = pred[j] - p;
             float dst2 = dot(d, d);
+            if (dst2 >= kH2) return;   // outside h: adds nothing
             density     += smoothingKernel(kSmoothingRadius, dst2);
             nearDensity += nearDensityKernel(kSmoothingRadius, dst2);
         });
@@ -136,15 +141,16 @@ void RefRenderer::stepSPH(float dt) {
 
             Float4 d = pred[j] - p;
             float dst2 = dot(d, d);
+            if (dst2 >= kH2) return;   // outside h: both kernel derivatives are 0
             float dst; Float4 dir;
-            if (dst2 > 0.f) { dst = sqrtf(dst2); dir = d / dst; }
+            if (dst2 > 0.f) { dst = sqrtf(dst2); dir = d * (1.f / dst); }
             else            { dst = 0.f; dir = overlapDir(i, j); }
 
             float sharedPressure = calculateSharedPressure(densities[i], densities[j]);
-            pressure += sharedPressure * dir * smoothingKernelDerivative(kSmoothingRadius, dst) / densities[j];
-
             float sharedNearPressure = calculateSharedNearPressure(nearDensities[i], nearDensities[j]);
-            pressure += sharedNearPressure * dir * nearDensityKernelDerivative(kSmoothingRadius, dst) / nearDensities[j];
+            float scale = sharedPressure * smoothingKernelDerivative(kSmoothingRadius, dst) / densities[j]
+                        + sharedNearPressure * nearDensityKernelDerivative(kSmoothingRadius, dst) / nearDensities[j];
+            pressure += dir * scale;
         });
         Float4 pressureAccel = pressure / densities[i];
         vel[i] += pressureAccel * dt;
@@ -174,11 +180,13 @@ float RefRenderer::jacobiIteration() {
         Float4 gradI = {0.f, 0.f, 0.f, 0.f};
         grid.forEachNeighbor(p.x, p.y, cs, [&](int j) {
             Float4 d = pred[j] - p;
-            density += smoothingKernel(kSmoothingRadius, dot(d, d));
+            float dst2 = dot(d, d);
+            if (dst2 >= kH2) return;   // outside h: adds no density and no gradient
+            density += smoothingKernel(kSmoothingRadius, dst2);
 
             float dst; Float4 dir;
             if (!pbfDir(i, j, d, dst, dir)) return;
-            Float4 g = -smoothingKernelDerivative(kSmoothingRadius, dst) * dir / kTargetDensity;
+            Float4 g = dir * (-smoothingKernelDerivative(kSmoothingRadius, dst) / kTargetDensity);
             gradI += g;
             sumGradSq += dot(g, g);
         });
@@ -237,7 +245,7 @@ void RefRenderer::gaussSeidelCell(int cx, int cy, float& maxErr) {
         auto gradOf = [&](int j, Float4& g) {
             float dst; Float4 dir;
             if (!pbfDir(i, j, pred[j] - p, dst, dir)) return false;
-            g = -smoothingKernelDerivative(kSmoothingRadius, dst) * dir / kTargetDensity;
+            g = dir * (-smoothingKernelDerivative(kSmoothingRadius, dst) / kTargetDensity);
             return true;
         };
 
@@ -245,7 +253,9 @@ void RefRenderer::gaussSeidelCell(int cx, int cy, float& maxErr) {
         Float4 gradI = {0.f, 0.f, 0.f, 0.f};
         forEachCandidate([&](int j) {
             Float4 d = pred[j] - p;
-            density += smoothingKernel(kSmoothingRadius, dot(d, d));
+            float dst2 = dot(d, d);
+            if (dst2 >= kH2) return;   // outside h: adds no density and no gradient
+            density += smoothingKernel(kSmoothingRadius, dst2);
             Float4 g;
             if (!gradOf(j, g)) return;
             gradI += g;

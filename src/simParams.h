@@ -54,6 +54,7 @@ constexpr float kSpawnVx = 0.f, kSpawnVy = 0.f;
 
 // ---- Numeric Constants ----
 constexpr float kPi = 3.14159265f;
+constexpr float kH2 = kSmoothingRadius * kSmoothingRadius;   // neighbors with d^2 >= kH2 add nothing
 constexpr float kH4 = kSmoothingRadius * kSmoothingRadius * kSmoothingRadius * kSmoothingRadius;
 constexpr float kSpikyNorm      = 6.f  / (kPi * kH4);   // W  = (h - d)^2 * kSpikyNorm
 constexpr float kSpikyDerivNorm = 12.f / (kPi * kH4);   // W' = (d - h)   * kSpikyDerivNorm

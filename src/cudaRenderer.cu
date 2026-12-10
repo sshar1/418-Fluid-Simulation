@@ -21,7 +21,6 @@
 void profilerStart() { cudaProfilerStart(); }
 void profilerStop()  { cudaProfilerStop(); }
 
-// Wrap CUDA API calls: print the error and exit instead of silently continuing.
 #define cudaCheck(call) \
     do { \
         cudaError_t err_ = (call); \
@@ -61,6 +60,7 @@ void CudaRenderer::setup(unsigned int vbo) {
     std::string name;
     cudaCheck(cudaGetDeviceCount(&deviceCount));
 
+    // This is from assignment 2
     printf("---------------------------------------------------------\n");
     printf("Initializing CUDA for CudaRenderer\n");
     printf("Found %d CUDA devices\n", deviceCount);
@@ -88,8 +88,6 @@ void CudaRenderer::setup(unsigned int vbo) {
         printf("---------------------------------------------------------\n");
     }
 
-    // Initial state is built on the host by SPH_sim (same code and RNG as the
-    // ref sim), then copied to the GPU.
     std::vector<float4> pos(numParticles), vel(numParticles);
     spawnParticles(numParticles, (float*)pos.data(), (float*)vel.data());
 
@@ -113,13 +111,13 @@ void CudaRenderer::setup(unsigned int vbo) {
     cudaCheck(cudaGraphicsGLRegisterBuffer(&vboResource, vbo, cudaGraphicsMapFlagsWriteDiscard));
 }
 
-// Returns (density, near density), both from one pass over the neighbors
+// Returns (density, near density) from one pass over the neighbors
 __device__ float2 calculateDensity(const float4* positions, float4 pos, Grid grid, const int* cellStart) {
     float density = 0.f, nearDensity = 0.f;
     grid.forEachNeighbor(pos.x, pos.y, cellStart, [&](int particle) {
         float4 d = positions[particle] - pos;
         float dst2 = dot(d, d);
-        if (dst2 >= kH2) return;   // outside h: adds nothing
+        if (dst2 >= kH2) return;   // outside h; adds nothing
         density     += smoothingKernel(kSmoothingRadius, dst2);
         nearDensity += nearDensityKernel(kSmoothingRadius, dst2);
     });
@@ -134,7 +132,7 @@ __device__ float3 calculateViscosityForce(const float4* positions, const float4*
     grid.forEachNeighbor(pos.x, pos.y, cellStart, [&](int particle) {
         float4 d = positions[particle] - pos;
         float dst2 = dot(d, d);
-        if (dst2 >= kH2) return;   // outside h: adds nothing, so skip loading its velocity
+        if (dst2 >= kH2) return;   // outside h; adds nothing
         float influence = viscositySmoothingKernel(kSmoothingRadius, dst2);
         float4 vj = velocities[particle];
         viscosity += make_float3(vj.x - vel.x, vj.y - vel.y, vj.z - vel.z) * influence;
@@ -143,24 +141,25 @@ __device__ float3 calculateViscosityForce(const float4* positions, const float4*
     return viscosity * kViscosityStrength;
 }
 
+// NOT USED ANYMORE
 // A = summation {A_j / p_j * ∇W} = summation {∇W}
-// __device__ float3 calculateDensityGradient(const float4* positions, float4 pos, float* densities, int n) {
-//     float4 grad = make_float4(0.f, 0.f, 0.f, 0.f);
-//     for (int particle = 0; particle < n; particle++) {
-//         float4 d = positions[particle] - pos;
+__device__ float3 calculateDensityGradient(const float4* positions, float4 pos, float* densities, int n) {
+    float4 grad = make_float4(0.f, 0.f, 0.f, 0.f);
+    for (int particle = 0; particle < n; particle++) {
+        float4 d = positions[particle] - pos;
 
-//         float dst_squared = dot(d, d);
-//         if (dst_squared <= __FLT_EPSILON__) continue;
+        float dst_squared = dot(d, d);
+        if (dst_squared <= __FLT_EPSILON__) continue;
 
-//         float dst = sqrt(dst_squared);
-//         float4 dir = d / dst;
+        float dst = sqrt(dst_squared);
+        float4 dir = d / dst;
 
-//         grad += -dir * smoothingKernelDerivative(kSmoothingRadius, dst);
-//     }
+        grad += -dir * smoothingKernelDerivative(kSmoothingRadius, dst);
+    }
 
-//     float3 res = make_float3(grad.x, grad.y, grad.z);
-//     return res; 
-// }
+    float3 res = make_float3(grad.x, grad.y, grad.z);
+    return res; 
+}
 
 // Direction to push apart two particles at the same spot (i, j are indices).
 __device__ inline float4 overlapDir(int i, int j) {
@@ -181,9 +180,8 @@ __device__ float4 calculatePressureForce(const float4* positions, float4 pos, co
 
         float4 d = positions[i] - pos;
         float dst_squared = dot(d, d);
-        if (dst_squared >= kH2) return;   // outside h: both kernel derivatives are 0
+        if (dst_squared >= kH2) return;   // outside h; both kernel derivatives are 0
 
-        // One division for the direction, instead of one per float4 component
         float dst; float4 dir;
         if (dst_squared > 0.f) { dst = sqrtf(dst_squared); dir = d * (1.f / dst); }
         else                   { dst = 0.f; dir = overlapDir(particle, i); }  // exact overlap: push apart anyway
@@ -191,18 +189,16 @@ __device__ float4 calculatePressureForce(const float4* positions, float4 pos, co
         float densityNeighbor = densities[i];
         float sharedPressure = calculateSharedPressure(myDensity, densityNeighbor);
 
-        // Near pressure which is alwasy repulsive
         float nearDensityNeighbor = nearDensities[i];
         float sharedNearPressure = calculateSharedNearPressure(myNearDensity, nearDensityNeighbor);
 
-        // Combine the scalars first, then scale the direction once
+        // Little optimization I found to combine the scalars first then multiply
+        // by the direction
         float scale = sharedPressure * smoothingKernelDerivative(kSmoothingRadius, dst) / densityNeighbor
                     + sharedNearPressure * nearDensityKernelDerivative(kSmoothingRadius, dst) / nearDensityNeighbor;
         pressure += dir * scale;
     });
 
-    // float3 res = make_float3(pressure.x, pressure.y, pressure.z);
-    // return res; 
     return pressure;
 }
 
@@ -228,13 +224,10 @@ __global__ void kernelPressures(float4* pos, float4* vel, const float* densities
     vel[i] += pressureAccel * dt;
 }
 
-// Reads every neighbor's velocity, so it writes to a separate buffer (velOut):
-// updating vel in place would let threads read a mix of old and new velocities.
 __global__ void kernelViscosity(const float4* pos, const float4* vel, float4* velOut, Grid grid, const int* cellStart, int n, float dt) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
 
-    // Like Sebastian's: no division by density, the strength absorbs it
     float3 viscosityAccel = calculateViscosityForce(pos, vel, i, grid, cellStart);
     float4 v = vel[i];   // keeps w (particle id)
     v.x += viscosityAccel.x * dt;
@@ -314,7 +307,7 @@ void CudaRenderer::step(float dt) {
     int threads = kBlockSize;
     int blocks  = (numParticles + threads - 1) / threads;
     kernelPredict<<<blocks, threads>>>((float4*)positions, (float4*)velocities, (float4*)predictedPos, numParticles, dt, kPredictLookahead);
-    buildGrid(); // TODO may be appropriate to only build grid once per display step than sim step, or only build once every k*dt seconds
+    buildGrid();
 
     kernelDensities<<<blocks, threads>>>((float4*)predictedPos, densities, nearDensities, grid, cellStart, numParticles);
     kernelPressures<<<blocks, threads>>>((float4*)predictedPos, (float4*)velocities, densities, nearDensities, grid, cellStart, numParticles, dt);
@@ -337,13 +330,13 @@ __global__ void kernelLambda(const float4* pos, float* lambdas, float* densities
         // Calculate density
         float4 d = pos[j] - p;
         float dst2 = dot(d, d);
-        if (dst2 >= kH2) return;   // outside h: adds no density and no gradient
+        if (dst2 >= kH2) return;   // outside h; adds no density and no gradient
         density += smoothingKernel(kSmoothingRadius, dst2);
 
         float dst; float4 dir;
         if (dst2 <= __FLT_EPSILON__) {
             if (j == i) return; // No gradient at self
-            dst = 0.f; dir = overlapDir(i, j);  // exact overlap: push apart anyway
+            dst = 0.f; dir = overlapDir(i, j);  // exact overlap push apart these guys
         } else {
             dst = sqrtf(dst2); dir = d * (1.f / dst);
         }
@@ -370,12 +363,12 @@ __global__ void kernelDeltaX(const float4* pos, const float* lambdas, float4* pr
     grid.forEachNeighbor(p.x, p.y, cellStart, [&](int j) {
         float4 d = pos[j] - p;
         float dst2 = dot(d, d);
-        if (dst2 >= kH2) return;   // outside h: no gradient, so skip loading its lambda
+        if (dst2 >= kH2) return;
 
         float dst; float4 dir;
         if (dst2 <= __FLT_EPSILON__) {
-            if (j == i) return;                 // self: no gradient
-            dst = 0.f; dir = overlapDir(i, j);  // exact overlap: push apart anyway
+            if (j == i) return;                 // self; no gradient
+            dst = 0.f; dir = overlapDir(i, j);  // exact overlap push apart these guys
         } else {
             dst = sqrtf(dst2); dir = d * (1.f / dst);
         }
@@ -389,7 +382,7 @@ __global__ void kernelDeltaX(const float4* pos, const float* lambdas, float4* pr
     const float hx = grid.boundsW / 2 - kParticleRadius, hy = grid.boundsH / 2 - kParticleRadius;
     q.x = fminf(fmaxf(q.x, -hx), hx);
     q.y = fminf(fmaxf(q.y, -hy), hy);
-    q.z = 0.f; // TODO fix when we go into 3d
+    q.z = 0.f;
     q.w = 0.f;
 
     predOut[i] = q;
@@ -528,7 +521,6 @@ __global__ void kernelUpdateVelocity(float4* pos, const float4* pred, float4* ve
     v.x = (q.x - p.x) / dt;
     v.y = (q.y - p.y) / dt;
     v.z = (q.z - p.z) / dt;
-    // TODO for now v.w is holding the id, but won't once we switch to 3d
 
     vel[i] = v;
     pos[i] = make_float4(q.x, q.y, q.z, 1.f);
@@ -538,7 +530,7 @@ void CudaRenderer::stepPBF(float dt) {
     int threads = kBlockSize;
     int blocks  = (numParticles + threads - 1) / threads;
     kernelPredict<<<blocks, threads>>>((float4*)positions, (float4*)velocities, (float4*)predictedPos, numParticles, dt, dt);
-    buildGrid(); // TODO may be appropriate to only build grid once per display step than sim step, or only build once every k*dt seconds
+    buildGrid();
 
     for (int it = 0; it < gMaxIters; it++) {
         cudaMemset(dMaxErr, 0, sizeof(float));
@@ -587,8 +579,6 @@ void CudaRenderer::writeToVBO() {
     cudaCheck(cudaGraphicsMapResources(1, &vboResource));
     cudaCheck(cudaGraphicsResourceGetMappedPointer((void**)&vboPtr, &bytes, vboResource));
 
-    // Layout in SPH_sim.h: positions, then colors. The kernel writes the whole
-    // buffer, which the WriteDiscard map flag set in setup() requires.
     int threads = kBlockSize;
     int blocks  = (numParticles + threads - 1) / threads;
     kernelWriteVBO<<<blocks, threads>>>((float4*)positions, (float4*)velocities, (float4*)vboPtr,

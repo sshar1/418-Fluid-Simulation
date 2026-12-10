@@ -16,7 +16,7 @@ static const int kWindowH = (int)(kWindowW * kBoundsH / kBoundsW);
 
 static SPH_sim* gSim = nullptr;
 static GLuint vbo = 0;
-static float gDt = kDt;          // kDtPBF when run with "pbf"
+static float gDt = kDt;          // kDtPBF when run with pbf
 static const char* gMode = "SPH";
 static bool gUseGS = false;
 static FixedStepper gStepper;
@@ -29,8 +29,6 @@ static void display() {
     auto t0 = std::chrono::steady_clock::now();
     for (int s = 0; s < steps; s++) gSim->step(gDt);
     if (steps > 0) gSim->writeToVBO();
-    // SPH kernels are async, so this undercounts them (the stepper then just
-    // allows more steps, as before). PBF syncs every iteration so it's fine.
     gStepper.stepsTook(steps, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
     stepsSinceTitle += steps;
 
@@ -112,10 +110,11 @@ int main(int argc, char** argv) {
     }
     if (usePBF) { gDt = kDtPBF; gMode = gUseGS ? "PBF-GS" : "PBF"; }
     gStepper = FixedStepper(gDt);
-    // stderr: in --stream mode stdout is the frame stream
     fprintf(stderr, "render: %s sim, %s, dt = 1/%.0f s\n", useCuda ? "cuda" : "ref (CPU)", gMode, 1.f / gDt);
 
-    if (hasFlag(argc, argv, "--stream"))   // headless, see stream.cpp
+    // Headless mode for viewing stream
+    // since we can't connect to ghc display
+    if (hasFlag(argc, argv, "--stream"))
         return runStream(makeSim(useCuda, usePBF), gDt);
 
     // Create gl context
@@ -149,7 +148,7 @@ int main(int argc, char** argv) {
     glBindBuffer(GL_ARRAY_BUFFER, 0);
 
     gSim->setup(vbo);
-    gSim->writeToVBO();   // so frames drawn before the first step aren't garbage
+    gSim->writeToVBO();
 
     glutDisplayFunc(display);
     glutIdleFunc(idle);

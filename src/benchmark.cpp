@@ -13,9 +13,6 @@
 
 int gMaxIters = kMaxIters;
 
-// Density error and speed, averaged over the steps measured. C_i = max(rho_i / rho0 - 1, 0)
-// is the compression error the PBF solvers use, with rho_i from the same kernel and grid
-// as the sims (self included). Speed is the distance moved in one step over dt.
 struct Quality {
     double meanC = 0, maxC = 0, meanSpeed = 0, maxSpeed = 0;
     int samples = 0;
@@ -70,10 +67,7 @@ static void readPositions(SPH_sim& sim, GLuint vbo, std::vector<float>& pos) {
     glBindBuffer(GL_ARRAY_BUFFER, 0);
 }
 
-// Runs skipSteps + 1 untimed steps (the +1 covers one-time costs like CUDA
-// JIT), then times `steps` steps. The readback at the end waits for the GPU.
-// With profile, a profiler using cudaProfilerApi records only the timed steps.
-// With q, it then runs `steps` more untimed steps and measures the quality after each.
+// Runs skipSteps + 1 untimed steps then times `steps` steps
 static double timeSim(SPH_sim& sim, int steps, int skipSteps, float dt, std::vector<float>& pos,
                       bool profile = false, Quality* q = nullptr, float boxScale = 1.f) {
     GLuint vbo;
@@ -135,7 +129,6 @@ int runBenchmark(int n, float boxScale, int steps, float skipSecs, bool usePBF, 
     printf("%s n=%d box=%gx%g density=%.1f skip=%gs steps=%d | cuda %.3f ms (%.2fx real time)",
            mode, n, w, h, n / (w * h), skipSecs, steps, cudaMs, 1000.0 * dt / cudaMs);
     if (runCPU) {
-        // Only meaningful for small STEPS and no skip: the two sims drift apart over time
         float maxDiff = 0.f;
         for (int i = 0; i < 4 * n; i++) {
             float diff = fabsf(refPos[i] - cudaPos[i]);
@@ -148,6 +141,6 @@ int runBenchmark(int n, float boxScale, int steps, float skipSecs, bool usePBF, 
                1.f / dt, usePBF ? gMaxIters : 0, q.meanC / q.samples, q.maxC / q.samples,
                q.meanSpeed / q.samples, q.maxSpeed);
     printf("\n");
-    fflush(stdout);   // stdout to a file is only written at a clean exit otherwise
+    fflush(stdout);
     return 0;
 }

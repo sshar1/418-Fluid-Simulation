@@ -1,15 +1,15 @@
 #pragma once
 
 // ---- Time ----
-constexpr float kDt    = 1.f / 240.f;   // explicit SPH: stiff pressure needs small steps
-constexpr float kDtPBF = 1.f / 60.f;    // PBF: stable at much larger steps
+constexpr float kDt    = 1.f / 240.f;
+constexpr float kDtPBF = 1.f / 60.f;
 constexpr int   kMaxStepsPerFrame = 8;
-constexpr double kMaxSimSecsPerFrame = 1.0 / 30.0;   // wall time a frame may spend stepping (see fixedStepper.h)
+constexpr double kMaxSimSecsPerFrame = 1.0 / 30.0;
 constexpr float kTimeScale = 1.f;
 
 // ---- World ----
 constexpr int   kNumParticles   = 100000;
-constexpr float kBoundsW        = 80.f; // 16
+constexpr float kBoundsW        = 80.f; // 16 before
 constexpr float kBoundsH        = 50.f;
 constexpr float kParticleRadius = 0.05f;
 
@@ -20,22 +20,16 @@ constexpr float kNearPressureMult = 25.f;
 constexpr float kPredictLookahead = 1.f / 120.f; // How far ahead to predict position
 
 // ---- PBF ----
-constexpr int   kMaxIters        = 10;     // cap on solver iterations per step
-extern int gMaxIters;                      // the cap the solvers use: kMaxIters unless --bench sets --iters
-constexpr float kMaxDensityError = 0.01f;  // stop once max C_i < 1% compression
-// Epsilon in lambda: shrinks each correction so it doesn't overshoot. Each
-// solver needs its own value:
-//  - Jacobi: all neighbors fix the same crowding at the same time, so full
-//    corrections add up and overshoot. At 1 the fluid never comes to rest.
-//  - Gauss-Seidel: particles take turns and see each other's moves, so it can
-//    take nearly the full correction. 10 only slows its convergence.
+constexpr int   kMaxIters        = 10;
+extern int gMaxIters;             
+constexpr float kMaxDensityError = 0.01f;
 constexpr float kPBFRelaxationJacobi = 10.f;
 constexpr float kPBFRelaxationGS     = 1.f;
 
 // ---- Forces ----
 constexpr float kGravity          = -9.8f;
-constexpr float kCollisionDamping = 0.9f;   // fraction of speed kept after a bounce
-constexpr float kSmoothingRadius  = 0.35f;   // smoothing radius for density
+constexpr float kCollisionDamping = 0.9f;
+constexpr float kSmoothingRadius  = 0.35f;
 constexpr float kViscosityStrength = 0.65f;
 
 // ---- CUDA launch ----
@@ -55,7 +49,7 @@ constexpr float kSpawnVx = 0.f, kSpawnVy = 0.f;
 
 // ---- Numeric Constants ----
 constexpr float kPi = 3.14159265f;
-constexpr float kH2 = kSmoothingRadius * kSmoothingRadius;   // neighbors with d^2 >= kH2 add nothing
+constexpr float kH2 = kSmoothingRadius * kSmoothingRadius;
 constexpr float kH4 = kSmoothingRadius * kSmoothingRadius * kSmoothingRadius * kSmoothingRadius;
 constexpr float kSpikyNorm      = 6.f  / (kPi * kH4);   // W  = (h - d)^2 * kSpikyNorm
 constexpr float kSpikyDerivNorm = 12.f / (kPi * kH4);   // W' = (d - h)   * kSpikyDerivNorm

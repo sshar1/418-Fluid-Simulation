@@ -96,11 +96,8 @@ static void packFrame(const unsigned char* vbo, int n, std::vector<unsigned char
 }
 
 int runStream(SPH_sim* sim, float dt) {
-    // stdout belongs to the frame stream from here on
     FILE* out = fdopen(dup(STDOUT_FILENO), "wb");
     dup2(STDERR_FILENO, STDOUT_FILENO);
-    // stdout now goes to stderr, which over ssh is a pipe, so stdio would buffer
-    // printf output in 4 KB blocks. Flush every line so debug prints show up live.
     setvbuf(stdout, nullptr, _IOLBF, 0);
 
     if (!makeOffscreenContext()) {

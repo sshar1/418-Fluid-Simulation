@@ -11,6 +11,7 @@
     <p>15-418/618 · Fall 2026 · Final Project</p>
     <h1>SPH Fluid Simulation in CUDA</h1>
     <p>Sami Sharif (ssharif) &amp; Nathan Mehaffy (nheaffy)</p>
+    <img class="banner" src="media/cool_water.png" alt="Rendered water from the fluid simulation.">
   </header>
 
   <main>
@@ -24,14 +25,59 @@
       <ul>
         <li><a href="proposal.html">Project proposal</a></li>
         <li><a href="milestone_report.html">Milestone report</a></li>
-        <li>Final report — coming soon</li>
+        <li><a href="final_report.html">Final report</a></li>
       </ul>
     </section>
 
     <section aria-labelledby="updates">
       <h2 id="updates">Project updates</h2>
-      <p>Progress updates, results, and demo videos will be posted here as the project develops.</p>
-      <p>See the <a href="proposal.html#schedule">project schedule</a> for our planned work.</p>
+
+      <!-- To add a GIF or picture, replace a placeholder div with:
+           <img src="media/NAME.gif" alt="SHORT DESCRIPTION"> -->
+
+      <article class="update">
+        <p class="update-date">Week 4</p>
+        <h3>Gauss-Seidel with graph coloring</h3>
+        <p>We added a Gauss-Seidel solver for PBF, where each particle sees its neighbors' corrections right away. To run it in parallel, we color the grid cells in a repeating 3&times;3 pattern of 9 colors. Cells of the same color never share particles, so all of them can be solved at once, one warp per cell. It converges in fewer iterations than Jacobi.</p>
+        <figure>
+          <img src="media/gs_coloring.png" alt="A 9 by 6 grid of cells labeled 0 to 8 in a repeating 3 by 3 pattern, with the color-4 cells filled in and their 3 by 3 neighborhoods outlined, showing that the neighborhoods do not overlap.">
+          <figcaption>All color-4 cells run in the same launch. Their 3&times;3 neighborhoods (outlined) never overlap.</figcaption>
+        </figure>
+      </article>
+
+      <article class="update">
+        <p class="update-date">Week 3</p>
+        <h3>Position Based Fluids with a Jacobi solver</h3>
+        <p>We added PBF. Instead of computing pressure forces, each step moves the particles directly until no region is too crowded, which lets us take 1/60&nbsp;s time steps instead of 1/240&nbsp;s. Getting it stable took some work. We were facing some issues with the simulation erupting into chaos, but by tuning some parameters and fixing minor bugs, the simulation reached stability.</p>
+        <figure>
+          <img src="media/pbf.gif" alt="gif of water simulation with pbf">
+        </figure>
+      </article>
+
+      <article class="update">
+        <p class="update-date">Week 3</p>
+        <h3>Viscosity and near pressure</h3>
+        <p>The first thing we did this week was make some minor changes to the physics in our simulation to make it more physically realistic. We added viscosity, which smooths out differences in velocity between neighboring particles, and near pressure, a short-range push that keeps particles from clumping into pairs.</p>
+        <figure>
+          <img src="media/before_after.png" alt="before and after viscosity fixes">
+        </figure>
+      </article>
+
+      <article class="update">
+        <p class="update-date">Week 2</p>
+        <h3>Making it fast</h3>
+        <p>We made big changes in performance. First, we noticed our kernel function was accidentally doing double-precision math, which runs at 1/32 speed on the RTX 2080. Keeping it in single precision and also caching a constant out took us from about 50&nbsp;ms to 3&nbsp;ms. Then we replaced the naive all-pairs search with a neighbor grid built by a counting sort, so each particle only checks particles in the 3&times;3 block of cells around it. At 256k particles, a step now takes 6.6&nbsp;ms, about 98&times; faster than our serial CPU version.</p>
+        <figure>
+          <img src="media/grid_cellstart.png" alt="A grid of cells with numbered particles. One particle searches the 3 by 3 block of cells around it. Below, the cellStart array points into the particle array, which is sorted by cell, so the search reads three contiguous ranges.">
+          <figcaption>Particles are sorted by cell, so the 3&times;3 search reads three contiguous ranges of the particle array.</figcaption>
+        </figure>
+      </article>
+
+      <article class="update">
+        <p class="update-date">Week 1</p>
+        <h3>First fluid on the screen</h3>
+        <p>We got the boilerplate of CUDA-OpenGL interop drawing points working. We also have explicit SPH in CUDA. Every particle still checks every other particle, so it is slow, but the physics works.</p>
+      </article>
     </section>
   </main>
 </body>
